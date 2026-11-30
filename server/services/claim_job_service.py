@@ -389,7 +389,13 @@ def run(batch_id: str) -> None:
             progress = {"stage": "copying", "offset": start,
                         "total": len(source_items), "groupSize": len(chunk),
                         "processed": 0, "verified": 0, "failed": 0,
-                        "created": 0, "startedAt": now_ts()}
+                        "created": 0,
+                        # 速度必须用「本组」口径：offset 是跨组累计（第二组从
+                        # 100 开始），而这个时间每组重置。第一版 ETA 把两者
+                        # 相除 —— 第二组 30 件时拿「本组已用 60 秒」除以
+                        # 「跨组已完成 130 件」，算出个位数秒/件，纯属胡来
+                        # （2026-11-30 负责人看到 12/15 秒就是这么来的）。
+                        "groupStartedAt": now_ts()}
             batch.settings = {**(batch.settings or {}), "progress": progress}
             batch.updated_at = now_ts()
             db.commit()

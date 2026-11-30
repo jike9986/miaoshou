@@ -2055,11 +2055,12 @@ def fill_carriers(client: MiaoshouClient, carriers: Iterable[int],
     failures: list[str] = []
     failure_details: list[dict[str, Any]] = []
     price_adjustments: list[dict[str, Any]] = []
-    # 预绑定店铺：整批一次调用，而不是每件一次（2026-11-19 提速）。
+    # 2026-11-30 复查：`already_bound` 那条提速路子试过又撤了。
     #
-    # claim_to_shop 接口本来就收列表（detailIds + shopIds），旧代码却每件调一次，
-    # 平白多花 N 次往返 × Pacer 间隔（0.90s）。50 件就是白等约 45 秒。
-    # 整批绑一次，绑不到的（个别载体失败）交给下面逐件读取时的判定。
+    # 想法是「生产者建草稿时顺手绑店，消费者免掉 bind，单件 4 次调用降 3 次」。
+    # 撤掉的原因：`Pacer.wait()` 在锁内 sleep，是**全局串行**的 —— 把 bind
+    # 挪到另一个线程只是换了它排队的位置，总调用数一点没变，整体耗时不变。
+    # 只有真正**删掉**一次上游调用才能提速，挪位置不行。
     bound_batch = False
     if carrier_list and not strict_readback_batching_disabled():
         try:

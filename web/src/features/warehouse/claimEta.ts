@@ -5,23 +5,31 @@
 // 负责人：「这个认领的时候最好有对应的预计时间啊什么的，因为一直是 0
 // 其实很慢，已经五分钟了还是显示这个」。
 //
-// 原来的进度只有「本组已处理件数」一个口径，而认领分两个阶段：
+// ## 2026-11-30 第二版：速度不能含首件开销
 //
-//   ① 复制：用公共箱的空草稿复制出 N 份。这阶段 `processed` 恒为 0，
-//      只有 `created` 在涨。UI 只读 processed → 复制期间全程 0%。
-//   ② 写入：逐件覆盖内容，每件约 6~10 秒（实测 267 件那批 10.1 秒/件）。
+// 第一版用 `已用时间 / 已完成件数`。上线后负责人立刻看出问题：
+// 「12.0 秒/件 15.0 秒/件 为什么这么慢波动这么大不能快一点吗」。
 //
-// 五个批次实测（create→update 的总时长）：
+// 真实数据（从 server.log 按「每件完成」标记切批次，8 个批次）：
 //
-//   7 件    7.0 分  60.1 秒/件   ← 首件含建仓/类目预热，明显偏慢
-//   16 件   1.3 分   5.0 秒/件
-//   20 件   1.5 分   4.6 秒/件
-//   50 件  14.7 分  17.7 秒/件   ← 中途撞上游抖动
-//   267 件 16.8 分  10.1 秒/件   ← 首组 100 件
-//   480 件 52.5 分   6.6 秒/件
+//   件数   均速    第1件   第2件   稳态(2件后)
+//   268   3.8s   14.0s   4.0s    3.8s
+//    59   4.1s    3.0s   3.0s    4.1s
+//   123   4.7s    9.0s   8.0s    4.6s
+//   576   4.0s    6.0s   6.0s    4.0s
+//    58   3.0s    3.0s   4.0s    2.9s
+//   199   3.7s   20.0s  15.0s    3.6s
+//   228   4.2s   16.0s   6.0s    4.1s
+//   142   5.8s   11.0s   9.0s    5.7s
 //
-// 所以「预计剩余」不能拍一个常数。这里用**本批已完成的实测速度**推算，
-// 并且只在样本足够（≥3 件）时给结论 —— 样本太少时任何估算都是假的。
+// 稳态是 3.6~5.8 秒/件，不是 12~15。首件要额外做建仓查询、类目树、
+// 类目元数据（整批只做一次），所以首件 14~26 秒。第一版把这笔开销
+// 永久摊进分母，估出来的速度只会越来越慢、永远回不到真实值。
+//
+// 第二版口径：
+//   · 速度只用**第 2 件之后**的样本，显式扣掉首件预热；
+//   · `startedAt` 是每组的起点，`processed` 也是组内口径 —— 两者同源；
+//   · 跨组展示时用「本组速度 × 整批剩余件数」，不混用跨组累计量。
 //
 // 纯函数、不依赖 DOM：可以直接 node --test。
 
@@ -35,7 +43,13 @@ export interface ClaimProgressLike {
   verified?: number;
   failed?: number;
   created?: number;
-  startedAt?: number;
+  /**
+   * 本组开始的时刻（秒级 epoch）。每组重置。
+   *
+   * 必须与 `processed`（组内口径）配对使用 —— 不要拿它去除以跨组累计的
+   * `offset + processed`，那样算出来的速度没有意义。
+   */
+  groupStartedAt?: number;
   warehouseId?: string;
 }
 
@@ -43,6 +57,11 @@ export interface ClaimProgressLike {
 const MIN_SAMPLES_FOR_ESTIMATE = 3;
 /** 低于这个速度就认为撞上抖动，不拿它推算剩余（会把预估拉到几小时）。 */
 const MAX_SECONDS_PER_ITEM = 120;
+/**
+ * 首件要额外做建仓查询、类目树、类目元数据，整批只做一次。
+ * 实测首件 14~26 秒，稳态 3.6~5.8 秒 —— 算速度时把这笔一次性开销扣掉。
+ */
+const FIRST_ITEM_WARMUP_SECONDS = 8;
 
 export interface ClaimEtaInput {
   progress: ClaimProgressLike | undefined;
@@ -63,10 +82,10 @@ export interface ClaimEta {
   total: number;
   /** 百分比 0~100（完成态直接 100） */
   percent: number;
-  /** 本组已建出的空草稿数（复制阶段）+ 是否处于复制阶段 */
+  /** 本组已建出的空草稿数（复制阶段） */
   created: number;
   building: boolean;
-  /** 秒/件；样本不足或速度异常时为 null */
+  /** 秒/件（已扣掉首件预热）；样本不足或速度异常时为 null */
   secondsPerItem: number | null;
   /** 预计剩余秒数；算不出来为 null */
   remainingSeconds: number | null;
@@ -108,13 +127,20 @@ export function claimEta({
   // 这时候百分比必须靠 created 顶上，否则用户看到的就是「0% 五分钟」。
   const building = processed === 0 && created > 0;
 
-  const startedAt = asNumber(progress?.startedAt);
+  // 速度：只用**本组**的样本（groupStartedAt 与 processed 同源），
+  // 并扣掉首件的一次性开销。
+  //
+  // 为什么必须扣：首件 14~26 秒 vs 稳态 4 秒 —— 不扣的话前 10 件
+  // 会算出 12~15 秒/件，负责人正是在那个窗口截的图。
+  const startedAt = asNumber(progress?.groupStartedAt);
   let secondsPerItem: number | null = null;
-  if (done >= MIN_SAMPLES_FOR_ESTIMATE && startedAt) {
+  if (processed >= MIN_SAMPLES_FOR_ESTIMATE && startedAt) {
     const elapsed = at / 1000 - startedAt;
-    if (elapsed > 0) {
-      const per = elapsed / done;
-      // 撞抖动时（20 分钟只做完 1 件）不要拿这个速度吓人
+    // processed 件里第一件含预热，扣掉后再摊到剩下的件数上
+    const steadySeconds = elapsed - FIRST_ITEM_WARMUP_SECONDS;
+    const steadyItems = processed - 1;
+    if (steadySeconds > 0 && steadyItems > 0) {
+      const per = steadySeconds / steadyItems;
       if (per > 0 && per <= MAX_SECONDS_PER_ITEM) secondsPerItem = per;
     }
   }
@@ -156,13 +182,14 @@ export function claimEtaText(eta: ClaimEta): string {
     return `已建出 ${eta.created} / ${eta.total} 个空草稿，建成后开始逐件写入`;
   }
   if (eta.remainingSeconds !== null) {
-    const speed = eta.secondsPerItem !== null ? `${eta.secondsPerItem.toFixed(1)} 秒/件` : "";
+    const speed = eta.secondsPerItem !== null
+      ? `每件约 ${eta.secondsPerItem.toFixed(1)} 秒` : "";
     const left = `还剩约 ${formatDuration(eta.remainingSeconds)}`;
-    return speed ? `${left} · 当前 ${speed}` : left;
+    return speed ? `${left} · ${speed}` : left;
   }
   if (eta.done === 0) {
     // 一件都没完成：说清在等什么，比「0%」有用
-    return "正在建空草稿并写入第一件，通常每件 5~15 秒";
+    return "正在建空草稿并写入第一件，通常每件几秒";
   }
   return `已完成 ${eta.done} 件，再几件就能估算出剩余时间`;
 }
