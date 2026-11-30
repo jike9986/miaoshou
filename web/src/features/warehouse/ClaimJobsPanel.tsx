@@ -12,6 +12,7 @@ import type {
 import { Badge, Button, Card, ErrorState, Progress } from "@/components/ui";
 import { useRefreshPublishLogs } from "@/lib/queries";
 import { toast } from "@/components/ui/toast";
+import { claimEta, claimEtaText } from "@/features/warehouse/claimEta";
 
 const labels: Record<string, string> = {
   pending: "待开始", running: "进行中", done: "已完成", failed: "失败",
@@ -29,6 +30,12 @@ const stageLabels: Record<string, string> = {
   saving: "\u6b63\u5728\u5199\u5165\u5546\u54c1",
   saved: "\u5546\u54c1\u5185\u5bb9\u5df2\u4fdd\u5b58\uff0c\u6b63\u5728\u786e\u8ba4\u91c7\u96c6\u7bb1",
   copying: "正在批量复制采集箱载体",
+  // 复制阶段的逐件事件（2026-11-30 加）：这是「0% 那五分钟」里唯一在涨的东西，
+  // 不给它文案就会落到兜底的「正在处理当前组」，看不出在建空草稿。
+  carrier_created: "正在建空草稿并逐件写入商品",
+  copy_deferred: "某件复制遇到上游抖动，已排到本组末尾重试",
+  copy_retry_round: "正在重试本组没建成的空草稿",
+  source_override: "正在对齐这件的 1688 货源链接",
   reuse: "正在准备可复用的采集箱载体",
   collect: "正在获取采集箱载体",
   collected: "载体已采集，等待上游确认",
@@ -183,6 +190,19 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
             ? (progress.offset ?? 0) + progress.processed
             : job.currentIndex;
         const done = Math.min(publishAttempted, progressDone);
+        // 认领任务的百分比 / 速度 / 预计剩余（发布任务走另一套，不算 ETA）。
+        //
+        // 单独算的原因见 claimEta.ts：认领分「复制空草稿」和「逐件写入」两个
+        // 阶段，原来的进度只认 processed，于是复制期间一律 0%（负责人
+        // 2026-11-30：「一直是0其实很慢，已经五分钟了还是显示这个」）。
+        const eta = isPublishJob
+          ? null
+          : claimEta({
+              progress,
+              total,
+              currentIndex: job.currentIndex,
+              active,
+            });
         const completedSuccesses = job.results.filter((row) => row.status === "ok").length;
         const completedFailures = job.results.filter((row) => row.status === "failed").length;
         const isPublishProcessing = job.status === "processing" && job.id.startsWith("pub_");
@@ -262,7 +282,9 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
             */}
             <Progress
               className="mt-2.5"
-              value={publishAttempted ? Math.round(done * 100 / publishAttempted) : 0}
+              value={isPublishJob
+                ? (publishAttempted ? Math.round(done * 100 / publishAttempted) : 0)
+                : (eta?.percent ?? 0)}
               tone={job.status === "failed" ? "danger" : job.status === "done" ? "success" : "brand"}
               showValue
             />
@@ -282,6 +304,13 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
               <p className="mt-1 text-xs text-fg-muted" role="status">
                 正在发布第 {Math.max(1, progress?.shopIndex ?? 0)} / {progress?.shopTotal ?? 1} 个店铺
                 ，单店约 30~60 秒
+              </p>
+            )}
+            {/* 认领的预计剩余：算得出来就说还剩多久，算不出来就说在等什么。
+                绝不只留一个 0% —— 用户没法判断是卡死还是慢。 */}
+            {active && !isPublishJob && eta && eta.total > 0 && (
+              <p className="mt-1 text-xs text-fg-secondary" role="status">
+                {claimEtaText(eta)}
               </p>
             )}
             {active && !isPublishJob && progress ? (

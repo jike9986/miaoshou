@@ -709,7 +709,25 @@ def _is_retryable_copy_error(exc: MiaoshouError) -> bool:
         （注意：unknown 意味着写请求可能已经到达妙手，所以调用方重试时
           必须靠 before_ids 快照去重，不能盲目当「没做过」）
     其余（业务错误：参数错、凭据错、商品不存在）重试也不会好，直接抛。
+
+    ## 业务错误必须立刻抛，否则会空转很久（2026-11-30）
+
+    `clm_051734c20ebd` 那批 480 件卡了 **77 分钟**，日志里是
+
+        载体货源链接覆盖失败 ... editCommonCollectBoxDetail.sourceAttrs[21].value
+        长度不能超过255个字符
+
+    这是**商品字段本身超长**，重试一万次也一样。但旧代码只看 kind，
+    只要不是凭据错就当可重试 → 3 轮 × 熔断退避（30~300 秒）× 外层 3 次
+    重试，白等 77 分钟才报错。所以这里加一道字段错误的排除。
     """
+    # 商品字段本身不合法：重试不会让它变合法。
+    # 妙手的字段校验错误都是 `xxx.yyy 长度/格式/不能为空` 这种形状。
+    text = str(exc or "")
+    if any(marker in text for marker in (
+            "长度不能超过", "不能为空", "格式不正确", "参数错误",
+            "不存在", "已被删除", "不能大于", "不能小于")):
+        return False
     if exc.kind in {"gateway", "rate_limit", "timeout", "unknown", "unreachable"}:
         return True
     # HTTP 5xx 也是上游侧问题，值得重试
@@ -2317,6 +2335,9 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                 "total": len(payload_list),
                 "verified": len(saved),
                 "failed": len(failed_sources),
+                # 写入阶段也带上已建出草稿数：界面复制/写入阶段都要用
+                # （复制跑得快，写入慢，两者都涨才看得出「没卡住」）。
+                "created": len(created),
             })
 
         try:

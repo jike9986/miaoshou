@@ -36,11 +36,14 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
+
+logger = logging.getLogger("aohuang.source_link")
 
 # 标准商品页模板。1688 的 detail.1688.com/offer/<id>.html 是长期稳定的形式。
 OFFER_URL_TEMPLATE = "https://detail.1688.com/offer/{offer}.html"
@@ -308,6 +311,49 @@ def source_urls_of(payloads: Iterable[Mapping[str, Any] | None]) -> list[str]:
 # 公共箱 stock 上限（实测 99999，超过就整单被拒：
 # 「editCommonCollectBoxDetail.stock 不能大于 99999」）
 COMMON_BOX_STOCK_CAP = 99999
+# 上游对 sourceAttrs[*].value 的硬上限。
+#
+# 2026-11-30 实测：`editCommonCollectBoxDetail.sourceAttrs[21].value 长度不能
+# 超过255个字符` 一天报了 102 次，每次都让整件的货源链接覆盖失败。那件商品
+# 的公共箱载体是**以前采集的**，某条规格值超长（拼色/拼款描述被塞了整段
+# 话术）。我们只改 sourceList，根本不该碰 sourceAttrs —— 但 edit 是整份
+# 回写，上游会把整份都校验一遍，于是老脏数据把新写入一起拦死。
+#
+# 夹到 255 而不是拒绝：商品本身的标题/图/价都还是对的，链接写不进去只是
+# 缺货源对齐，不该让整件认领失败。
+COMMON_BOX_ATTR_VALUE_MAX = 255
+
+
+def _clamp_attr_values(edit: dict[str, Any]) -> int:
+    """把 sourceAttrs / skuMap 里超长的规格值夹到上游上限，返回夹住条数。
+
+    为什么在这里做：`override_common_box_source` 是整份回写，上游对**所有**
+    字段一起校验。旧载体的脏值超长时，哪怕我们只想改 sourceList，整次 edit
+    也会被拒，于是逐件重试 3 轮 × 熔断退避，一件能拖 25 分钟（2026-11-30
+    `clm_051734c20ebd` 就是这么空转 77 分钟的）。
+    """
+    clamped = 0
+
+    def _fix(value: Any) -> Any:
+        nonlocal clamped
+        if isinstance(value, str) and len(value) > COMMON_BOX_ATTR_VALUE_MAX:
+            clamped += 1
+            return value[:COMMON_BOX_ATTR_VALUE_MAX]
+        return value
+
+    for attr in edit.get("sourceAttrs") or []:
+        if isinstance(attr, dict) and "value" in attr:
+            attr["value"] = _fix(attr["value"])
+    for entry in (edit.get("skuMap") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        for key, value in list(entry.items()):
+            if isinstance(value, str):
+                entry[key] = _fix(value)
+        for attr in entry.get("attrs") or []:
+            if isinstance(attr, dict) and "value" in attr:
+                attr["value"] = _fix(attr["value"])
+    return clamped
 
 
 def build_source_list(url: str) -> list[dict[str, Any]]:
@@ -390,6 +436,13 @@ def override_common_box_source(client: Any, common_detail_id: int | str,
                 stock = entry.get("stock")
                 if isinstance(stock, (int, float)) and stock > COMMON_BOX_STOCK_CAP:
                     entry["stock"] = COMMON_BOX_STOCK_CAP
+        # 老载体的超长规格值必须一起夹住，否则整份回写会被上游拒绝，
+        # 我们明明只改 sourceList 却连带写不进去（2026-11-30，102 次）。
+        clamped = _clamp_attr_values(template)
+        if clamped:
+            logger.warning(
+                "公共箱 %s 有 %d 处规格值超过 %d 字符，已截断后写入",
+                common_detail_id, clamped, COMMON_BOX_ATTR_VALUE_MAX)
         fresh["cid"] = int(common_detail_id)
         fresh["edit"] = template
         fresh["oss"] = oss_md5
@@ -412,6 +465,9 @@ def override_common_box_source(client: Any, common_detail_id: int | str,
     # sourceMataInfo.oriItemNum 要与 sourceItemId 一致，否则上游认为货源没对齐
     if isinstance(body_edit.get("sourceMataInfo"), dict) and wanted_offer:
         body_edit["sourceMataInfo"]["oriItemNum"] = wanted_offer
+    # 链式 edit 时 template 来自上一次的 body_edit，理论上已经夹过了；
+    # 这里再夹一次是幂等的，防止调用方自己塞了超长值进来。
+    _clamp_attr_values(body_edit)
 
     try:
         response = client.edit_common_box_detail({

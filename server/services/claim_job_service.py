@@ -388,7 +388,8 @@ def run(batch_id: str) -> None:
                 item.attempt += 1
             progress = {"stage": "copying", "offset": start,
                         "total": len(source_items), "groupSize": len(chunk),
-                        "processed": 0, "verified": 0, "failed": 0}
+                        "processed": 0, "verified": 0, "failed": 0,
+                        "created": 0, "startedAt": now_ts()}
             batch.settings = {**(batch.settings or {}), "progress": progress}
             batch.updated_at = now_ts()
             db.commit()
@@ -403,9 +404,16 @@ def run(batch_id: str) -> None:
                 # SQLite allows one writer, so retain its group boundaries.
                 if db.get_bind().dialect.name == "sqlite":
                     return
+                # `created` 必须放行（2026-11-30）：
+                #
+                # 认领是「先建空草稿（复制），再逐件写入」。复制阶段的进度
+                # 只在 carrier_created 事件里，而原来这个 key 被白名单挡掉了 ——
+                # 于是复制跑了多久，界面上都是 0%，用户以为卡死（负责人：
+                # 「一直是0其实很慢，已经五分钟了还是显示这个」）。
+                # 现在把已建出的草稿数也存下来，界面能显示「已建出 X / N」。
                 _progress.update({key: value for key, value in event.items()
                                   if key in {"stage", "processed", "verified", "saved", "failed",
-                                             "warehouseId"}})
+                                             "warehouseId", "created", "detailId"}})
                 progress_db = SessionLocal()
                 try:
                     current = progress_db.get(Batch, batch_id)

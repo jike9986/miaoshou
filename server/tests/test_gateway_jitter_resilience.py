@@ -266,6 +266,47 @@ def test_incomplete_receipt_is_deferred_not_fatal(monkeypatch):
     assert details == [9001]
 
 
+class TestFieldErrorsAreNotRetried:
+    """商品字段错误不许重试（2026-11-30，卡了 77 分钟那次）。
+
+    `clm_051734c20ebd` 480 件跑 77 分钟后全失败，日志是
+    `editCommonCollectBoxDetail.sourceAttrs[21].value 长度不能超过255个字符`
+    —— 这是商品字段本身超长，重试一万次也一样。旧代码只看 kind 就判可重试，
+    于是 3 轮 × 熔断退避（30~300s）× 外层 3 次重试 = 白等 77 分钟。
+    """
+
+    @pytest.mark.parametrize("message", [
+        "妙手接口失败 [fail]：editCommonCollectBoxDetail.sourceAttrs[21].value "
+        "长度不能超过255个字符",
+        "妙手接口失败 [fail]：title 不能为空",
+        "妙手接口失败 [fail]：此产品在采集箱中已被删除",
+        "妙手接口失败 [fail]：editCommonCollectBoxDetail.stock 不能大于 99999",
+    ])
+    def test_field_errors_are_not_retryable(self, message):
+        exc = MiaoshouError(message, kind="unknown")
+        assert carrier_service._is_retryable_copy_error(exc) is False
+
+    def test_gateway_timeout_is_still_retryable(self):
+        """排除规则不能误伤真正的抖动。"""
+        for kind in ("gateway", "timeout", "rate_limit", "unreachable"):
+            exc = MiaoshouError("下游服务响应超时", kind=kind)
+            assert carrier_service._is_retryable_copy_error(exc) is True
+
+    def test_field_error_fails_fast_without_burning_rounds(self, monkeypatch):
+        """确认真的不重试：只调一次就抛，不给它 3 轮退避的机会。"""
+        client = _BoxClient([
+            MiaoshouError(
+                "妙手接口失败 [fail]：editCommonCollectBoxDetail.sourceAttrs[21]"
+                ".value 长度不能超过255个字符",
+                kind="unknown")])
+        _patch_collect(monkeypatch, client)
+        monkeypatch.setattr(carrier_service.time, "sleep", lambda *_: None)
+        with pytest.raises(carrier_service.CarrierError) as exc:
+            carrier_service.collect_carriers(None, client, count=1)
+        assert "复制结果未确认" in str(exc.value)
+        assert client.claim_calls == 1
+
+
 # --- 4. 在途台账逐件剔除 ---------------------------------------------------
 @pytest.fixture
 def publish_env():

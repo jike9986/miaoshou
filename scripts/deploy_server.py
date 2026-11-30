@@ -27,6 +27,11 @@ FILES = [
     ("services/image_review_service.py",    "services/image_review_service.py"),
     ("services/readback_check.py",          "services/readback_check.py"),
     ("services/pre_save_check.py",          "services/pre_save_check.py"),
+    # 货源链接覆盖（2026-11-30 补）：认领时逐件改公共箱的 1688 链接，
+    # 也是「规格值超 255 字符」脏数据的夹取点。它原来**不在清单里** ——
+    # 改了也不会传到服务器，本地测通、线上跑旧代码，属于最难查的一类问题。
+    ("services/source_link.py",             "services/source_link.py"),
+    ("services/claim_job_service.py",        "services/claim_job_service.py"),
     ("services/warehouse_service.py",       "services/warehouse_service.py"),
     ("services/product_service.py",         "services/product_service.py"),
     ("api/sync.py",                         "api/sync.py"),
@@ -59,10 +64,36 @@ def main():
     sftp = c.open_sftp()
     for local_rel, remote_rel in FILES:
         local_path = LOCAL_BASE / local_rel
+        if not local_path.is_file():
+            # 清单写错文件名时这里会静默跳过，服务器跑旧代码而本地「部署成功」。
+            raise SystemExit(f"清单里的文件不存在：{local_path}")
         remote_path = f"{REMOTE_BASE}/{remote_rel}"
         print(f"  uploading {local_rel} -> {remote_path}")
         sftp.put(str(local_path), remote_path)
         print(f"  OK")
+
+    # 落盘校验：上传后比对大小，抓「改了没传上去」这类静默失败。
+    #
+    # 2026-11-30 就踩过：services/source_link.py 根本不在 FILES 里，
+    # 本地改完、跑部署脚本显示成功、线上还是旧代码 —— 症状是「本地测通了
+    # 线上没效果」，一天里最难查的那类问题。
+    mismatch = []
+    for local_rel, remote_rel in FILES:
+        local_size = (LOCAL_BASE / local_rel).stat().st_size
+        try:
+            remote_size = sftp.stat(f"{REMOTE_BASE}/{remote_rel}").st_size
+        except OSError as exc:
+            mismatch.append(f"{remote_rel}: 读取失败 {exc}")
+            continue
+        if local_size != remote_size:
+            mismatch.append(
+                f"{remote_rel}: 本地 {local_size} ≠ 服务器 {remote_size}")
+    if mismatch:
+        sftp.close()
+        c.close()
+        raise SystemExit("上传后大小不一致，已在重启前中止：\n  "
+                         + "\n  ".join(mismatch))
+    print(f"  全部 {len(FILES)} 个文件大小一致")
     sftp.close()
 
     print("Restarting service...")

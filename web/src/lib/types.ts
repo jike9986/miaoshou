@@ -1265,6 +1265,11 @@ export interface BatchSettings {
     saved?: number;
     failed?: number;
     warehouseId?: string;
+    /** 认领：已建出的空草稿数（复制阶段唯一有意义的进度，别处不用） */
+    created?: number;
+    /** 认领：本组开始时间（秒级 epoch），用来算速度与预计剩余 */
+    startedAt?: number;
+    detailId?: string;
     /** 发布任务：当前发到第几个店铺 / 共几个店铺 */
     shopIndex?: number;
     shopTotal?: number;
