@@ -78,7 +78,7 @@ import { isCollectBoxReadOnly } from "@/features/automation/collectBoxSelectionG
 import { ProgressPanel } from "@/features/automation/ProgressPanel";
 import { RunHistoryPanel } from "@/features/automation/RunHistoryPanel";
 import { AccountSwitcher } from "@/features/auth/UnlockPage";
-import { useSessionStore } from "@/features/stores";
+import { useScopedShopId } from "@/features/stores";
 import { useOperatorIdentity } from "@/lib/operator";
 import {
   DEFAULT_SETTINGS,
@@ -156,7 +156,8 @@ export function AutomationPage() {
   const operatorId = operatorIdentity?.id ?? null;
   const canManageSharedAssets = operatorIdentity?.role === "teacher" || operatorIdentity?.role === "admin";
   const connected = status?.connected ?? false;
-  const currentShopId = useSessionStore((state) => state.currentShopId);
+  // 店铺与账号必须配对：切账号后存档里别人的店会被判为无效（返回 null）。
+  const currentShopId = useScopedShopId(status?.accountId ?? null);
   const narrow = useIsNarrow();
   const shortViewport = useMediaQuery("(max-height: 760px)");
   const scrollLayout = narrow || shortViewport;

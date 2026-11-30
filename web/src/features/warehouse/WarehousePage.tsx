@@ -45,7 +45,7 @@ import {
   useWarehouseList,
 } from "@/lib/queries";
 import type { AuthStatus, BatchDetailResponse, BatchListResponse, GroupFacet, Product } from "@/lib/types";
-import { useSessionStore, useWarehouseStore } from "@/features/stores";
+import { useScopedShopId, useWarehouseStore } from "@/features/stores";
 import { Pagination } from "@/features/shared";
 import { PageContent, PageHeader } from "@/components/layout";
 import {
@@ -112,11 +112,13 @@ export function WarehousePage() {
   const query = useWarehouseStore();
   const { clearSelected, deselectMany, selectMany, toggleSelected } = query;
   const queryClient = useQueryClient();
-  const currentShopId = useSessionStore((state) => state.currentShopId);
   const { data: auth } = useAuthStatus();
   const connected = auth?.connected ?? false;
   const accountId = auth?.accountId ?? null;
   const operatorId = identity?.id ?? null;
+  // 店铺必须与账号配对校验：账号换了而存档里还是别人的店时返回 null，
+  // 调用方走「请先选择店铺」，不会把认领静默写进别人的店。
+  const currentShopId = useScopedShopId(accountId);
   // Keep tracking a submitted task when the user returns to the product list.
   const claimJobs = useQuery({
     queryKey: queryKeys.claimJobs.list(operatorId, accountId),

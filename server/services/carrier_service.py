@@ -655,6 +655,46 @@ def _collect_box_snapshot(client: MiaoshouClient, *,
     return found
 
 
+def _upstream_failure_hint(exc: MiaoshouError | None) -> str:
+    """把上游技术错误折成一句用户能据以行动的话。
+
+    ## 为什么要有这一层（2026-11-30）
+
+    负责人看到的原文是「载体创建中断：还有 1 件载体没能建成」——
+    「中断」「没能建成」都是我们内部流水线的说法，看不出该做什么。
+    真因是妙手接口连续 20 分钟超时（httpx 抛 RemoteProtocolError，
+    或 HTTP 200 + result=fail「下游服务响应超时」），跟用户的操作和
+    商品数据毫无关系，正确动作只有一个：等一会儿再点一次。
+
+    所以：技术原文（异常类名、kind、熔断剩余秒数）继续写进 progress
+    事件和 failureDetails 的 reason 里给排查用，弹窗上只说结论。
+
+    kind 的取值见 MiaoshouError：
+      · timeout     —— httpx.TimeoutException
+      · unknown     —— httpx 其它传输异常（RemoteProtocolError 落这里）
+      · unreachable —— 连不上 / 熔断暂停
+      · gateway     —— HTTP 200 但 result=fail（下游服务响应超时/繁忙）
+      · rate_limit  —— 撞 QPS 限流
+    """
+    kind = str(getattr(exc, "kind", "") or "")
+    text = str(exc or "")
+    if kind == "timeout":
+        return "妙手接口超时"
+    if kind == "rate_limit":
+        return "妙手接口限流"
+    if kind == "unreachable":
+        return "连不上妙手接口"
+    if kind == "gateway":
+        return "妙手接口响应超时"
+    if kind == "unknown":
+        # RemoteProtocolError / ReadError 都是「连上了但中途断了」，
+        # 用户端表现就是「一直在等、最后失败」，按超时说才不误导。
+        if "RemoteProtocol" in text or "Timeout" in text or "超时" in text:
+            return "妙手接口超时"
+        return "妙手接口连接中断"
+    return "妙手接口不稳定"
+
+
 def _is_retryable_copy_error(exc: MiaoshouError) -> bool:
     """这次复制失败能不能靠「排到队尾再试一次」解决。
 
@@ -835,6 +875,9 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
         # 已分好链接、但复制失败待重试的件。
         # 每项是那件该用的链接；重试时必须**重新把它自己的链接设回去**。
         retry_targets: list[str] = []
+        # 最后一次「可重试」的上游错误。轮数用尽时用它给出真因
+        # （是超时、限流，还是连接断了），而不是只说「没能建成」。
+        last_copy_error: MiaoshouError | None = None
         while pending_copies > 0 and item_round <= CARRIER_ITEM_RETRY_ROUNDS:
             deferred = 0
             # 本轮要处理的目标链接：优先补上一轮失败的，再按序分新的。
@@ -883,6 +926,7 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                     # 其余（凭据错、参数错）才真的抛出去。
                     if _is_retryable_copy_error(exc):
                         deferred += 1
+                        last_copy_error = exc
                         # 记住这一件的目标链接，下一轮把这个链接重新设回去
                         retry_targets.append(target)
                         if progress:
@@ -934,11 +978,35 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
             # 再把这几件排到队尾重跑。轮数上限见 CARRIER_ITEM_RETRY_ROUNDS。
             item_round += 1
             if item_round > CARRIER_ITEM_RETRY_ROUNDS:
+                # 原文案是「载体创建中断：还有 1 件载体没能建成」——
+                # 用户看不出发生了什么，也不知道该做什么（2026-11-30 反馈）。
+                #
+                # 这里要分两种收手原因，因为**该做的事完全不同**：
+                #   · 上游报错（超时/限流/连不上）→ 商品数据没问题，等会儿
+                #     重试就行，直接说「妙手接口超时，请稍后再试」。
+                #   · 复制回执不完整 → 妙手可能**已经把草稿建出来了**，
+                #     盲目重试会多出一份重复草稿，必须先让人去采集箱看一眼。
+                #     这种情况不能再劝「重试」。
+                # 技术原文放进 details["upstream"]，排查照样拿得到。
+                if last_copy_error is not None:
+                    hint = _upstream_failure_hint(last_copy_error)
+                    advice = "请稍后重试"
+                    consequence = f"（这次有 {deferred} 件没建成，已自动重试 {CARRIER_ITEM_RETRY_ROUNDS} 轮）"
+                elif deferred:
+                    hint = "妙手没确认复制结果"
+                    advice = "请先到采集箱核对是否已经建出草稿，勿重复操作"
+                    consequence = f"（有 {deferred} 件回执没确认）"
+                else:
+                    hint = "妙手接口不稳定"
+                    advice = "请稍后重试"
+                    consequence = f"（这次有 {deferred} 件没建成）"
                 raise CarrierError(
-                    f"还有 {deferred} 件载体没能建成（已重试 "
-                    f"{CARRIER_ITEM_RETRY_ROUNDS} 轮），请稍后重试这 {deferred} 件",
+                    f"{hint}，{advice}{consequence}",
                     commonId=common_id, deferred=deferred,
-                    available=len(details) + len(new_ids), required=count)
+                    available=len(details) + len(new_ids), required=count,
+                    upstream=(str(last_copy_error)[:200] if last_copy_error else ""),
+                    upstreamKind=str(getattr(last_copy_error, "kind", "") or ""),
+                    retryRounds=CARRIER_ITEM_RETRY_ROUNDS)
             if progress:
                 progress({"stage": "copy_retry_round", "commonId": common_id,
                           "round": item_round, "deferred": deferred})
@@ -956,8 +1024,10 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
             raise CarrierError("复制接口未返回新的商品 ID，请先检查采集箱，勿重复操作",
                                commonId=common_id, required=count)
     if len(details) < count:
-        raise CarrierError(f"只创建了 {len(details)} 个载体，需要 {count} 个",
-                           available=len(details), required=count)
+        raise CarrierError(
+            f"妙手没建出足够的空草稿（建出 {len(details)} 个，需要 {count} 个），"
+            "请先检查采集箱再重试",
+            available=len(details), required=count)
     return details
 
 
@@ -2305,15 +2375,27 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
     producer.join()
     if producer_errors:
         exc = producer_errors[0]
-        message = str(exc) if isinstance(exc, CarrierError) else str(exc)[:120]
-        failures.append(f"载体创建中断：{message}")
+        # CarrierError 的 message 现在已经是给用户看的那句（「妙手接口超时，
+        # 请稍后重试…」）。再套一层「载体创建中断：」只会把结论淹掉，
+        # 而且「中断」「载体」都是内部词。技术原文单独放进 details。
+        if isinstance(exc, CarrierError):
+            message = str(exc)
+            technical = str((exc.details or {}).get("upstream") or "")[:200]
+        else:
+            message = _upstream_failure_hint(exc) if isinstance(exc, MiaoshouError) \
+                else str(exc)[:120]
+            technical = str(exc)[:200]
+        failures.append(message)
         failure_details.append({"sourceIndex": len(created), "certain": False,
-                                "reason": f"载体创建中断：{message}"})
+                                "reason": message, "upstream": technical})
     if len(created) < len(payload_list) and not producer_errors:
-        failures.append(f"只创建了 {len(created)} 个载体，需要 {len(payload_list)} 个")
+        failures.append(
+            f"妙手只建出 {len(created)} 个空草稿，这批要 {len(payload_list)} 个；"
+            "请稍后重试未建成的部分")
         for index in range(len(created), len(payload_list)):
-            failure_details.append({"sourceIndex": index, "certain": False,
-                                    "reason": "载体创建数量不足，结果需要核对"})
+            failure_details.append({
+                "sourceIndex": index, "certain": False,
+                "reason": "妙手没建出对应的空草稿，结果需要核对"})
     failed_sources.extend(index for index in range(len(created), len(payload_list)))
     return {"carriers": created, "saved": saved, "savedSources": saved_sources,
             "failedSources": failed_sources, "failures": failures,

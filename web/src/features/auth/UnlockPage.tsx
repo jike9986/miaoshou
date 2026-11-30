@@ -59,23 +59,39 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
   const { data: status } = useAuthStatus(true);
   const selectAccount = useSelectAccount();
   const currentShopId = useSessionStore((state) => state.currentShopId);
-  const setCurrentShopId = useSessionStore((state) => state.setCurrentShopId);
+  const currentShopAccountId = useSessionStore((state) => state.currentShopAccountId);
+  const setCurrentShop = useSessionStore((state) => state.setCurrentShop);
+  const syncCurrentShopFromStorage = useSessionStore(
+    (state) => state.syncCurrentShopFromStorage);
   const connected = status?.connected ?? false;
+  const activeAccountId = status?.accountId ?? null;
 
   const { data: shopsData } = useShops(status?.accountId, { enabled: connected });
   const shops = shopsData?.shops ?? [];
   const switchDisabled = disabled || selectAccount.isPending;
 
-  // 首次拿到店铺列表时默认选中第一家有货权的店铺
+  // 账号一确定就先按账号恢复存档里的店铺；存档记的是别的账号的店铺时
+  // 会被判为无效（这就是「切账号后默认认领到别人店里」的根因）。
+  useEffect(() => {
+    if (!connected) return;
+    syncCurrentShopFromStorage(activeAccountId);
+  }, [connected, activeAccountId, syncCurrentShopFromStorage]);
+
+  // 首次拿到店铺列表时默认选中第一家有货权的店铺。
+  // 归属不一致（currentShopAccountId ≠ 当前账号）同样视为未选。
   useEffect(() => {
     if (!connected) {
-      if (currentShopId !== null) setCurrentShopId(null);
+      if (currentShopId !== null) setCurrentShop(null, null);
       return;
     }
     if (shops.length === 0) return;
-    const exists = shops.some((shop) => shop.shopId === currentShopId);
-    if (!exists) setCurrentShopId(shops[0].shopId);
-  }, [connected, shops, currentShopId, setCurrentShopId]);
+    const sameAccount = currentShopAccountId === activeAccountId;
+    const exists = sameAccount && shops.some((shop) => shop.shopId === currentShopId);
+    if (!exists) setCurrentShop(shops[0].shopId, activeAccountId);
+  }, [
+    connected, shops, currentShopId, currentShopAccountId, activeAccountId,
+    setCurrentShop,
+  ]);
 
   if (!connected) return null;
 
@@ -106,7 +122,10 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
               accountId,
               {
                 onSuccess: (result) => {
-                  setCurrentShopId(result.shops[0]?.shopId ?? null);
+                  // 必须带上新账号 id：不带的话存档里会留一个没有归属的
+                  // shopId，下次再切账号就会被误认成「本账号选过的店」。
+                  setCurrentShop(
+                    result.shops[0]?.shopId ?? null, result.accountId ?? accountId);
                   toast.success(`已切换到「${target?.name ?? accountId}」`, {
                     description: "正在核对新账号的商品与店铺数据",
                   });
@@ -145,7 +164,7 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
         disabled={switchDisabled}
         value={currentShopId}
         onChange={(shopId) => {
-          setCurrentShopId(shopId);
+          setCurrentShop(shopId, activeAccountId);
           const shop = shops.find((item) => item.shopId === shopId);
           toast.info(`已切换到「${shop?.name ?? shopId}」`);
         }}

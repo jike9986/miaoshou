@@ -198,14 +198,54 @@ def test_deferred_copy_retries_and_still_finishes(monkeypatch):
 
 
 def test_deferred_copy_gives_up_after_round_limit(monkeypatch):
-    """一直失败就按轮数上限收手，并说清还剩几件没建成。"""
+    """一直失败就按轮数上限收手，并说清上游到底怎么了。
+
+    2026-11-30 负责人反馈：「载体创建中断：还有 1 件载体没能建成」看不出真因，
+    实际是妙手接口连续 20 分钟超时。文案必须直接点出「妙手接口超时」，
+    内部说法（中断、没能建成、载体）不该出现在结论里。
+    """
     fail = [_err("gateway") for _ in range(CARRIER_ITEM_RETRY_ROUNDS + 3)]
     client = _BoxClient(fail)
     _patch_collect(monkeypatch, client)
     with pytest.raises(carrier_service.CarrierError) as exc:
         carrier_service.collect_carriers(None, client, count=1)
-    assert "没能建成" in str(exc.value)
+    message = str(exc.value)
+    assert "妙手接口响应超时" in message
+    assert "稍后重试" in message
+    assert "中断" not in message
+    assert "没能建成" not in message
     assert exc.value.details["deferred"] >= 1
+    # 技术原文保留在 details 里，排查时仍然拿得到
+    assert exc.value.details["upstream"]
+    assert exc.value.details["upstreamKind"] == "gateway"
+
+
+def test_timeout_copy_error_names_timeout(monkeypatch):
+    """传输层超时要按超时说，而不是归成「不稳定」。"""
+    fail = [MiaoshouError("妙手接口超时", kind="timeout")
+            for _ in range(CARRIER_ITEM_RETRY_ROUNDS + 3)]
+    client = _BoxClient(fail)
+    _patch_collect(monkeypatch, client)
+    with pytest.raises(carrier_service.CarrierError) as exc:
+        carrier_service.collect_carriers(None, client, count=1)
+    assert "妙手接口超时" in str(exc.value)
+    assert exc.value.details["upstreamKind"] == "timeout"
+
+
+def test_upstream_failure_hint_maps_every_kind():
+    """每个 kind 都要有一句能照着做的话，不能落到内部术语。"""
+    cases = {
+        ("妙手接口超时", "timeout"): "妙手接口超时",
+        ("妙手接口失败 [fail]：下游服务响应超时", "gateway"): "妙手接口响应超时",
+        ("妙手接口限流", "rate_limit"): "妙手接口限流",
+        ("妙手连续连不上", "unreachable"): "连不上妙手接口",
+        ("请求妙手接口失败：RemoteProtocolError", "unknown"): "妙手接口超时",
+        ("请求妙手接口失败：ReadError", "unknown"): "妙手接口连接中断",
+    }
+    for (text, kind), expected in cases.items():
+        hint = carrier_service._upstream_failure_hint(MiaoshouError(text, kind=kind))
+        assert hint == expected, f"{kind}/{text} → {hint}"
+        assert "中断" not in hint or expected.endswith("中断")
 
 
 def test_business_error_still_fails_immediately(monkeypatch):

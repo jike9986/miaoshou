@@ -134,6 +134,32 @@
 - 复验：330 件商品 5110 个地址 **全 200，0 失败**
 - 详见 `../image-pipeline/cron-promote-payload-desync-2026-11-27.md`
 
+### 2026-11-30 切账号后默认认领到别人的店里（已修）
+
+负责人：「点过别人的店，切账号后 shopId 不变，静默认领到别人店里。」
+
+- 根因：`features/stores.ts` 的店铺存档只写 `shopId`，不写账号。
+  `shopId` 只在妙手账号内唯一，切账号后旧值仍被当成有效选择
+- 修：存档改 `accountId:shopId`；读取时校验账号，对不上返回 null；
+  老存档（裸 shopId）一律丢弃
+- 业务页统一用 `useScopedShopId(accountId)`（`WarehousePage` 认领/发布、
+  `AutomationPage` 自动分配），账号对不上时走「请先选择店铺」分支
+- 新增 `web/src/features/stores.scoped-shop.test.mjs` 7 条用例
+- 详见 `shop-scope-account-2026-11-30.md`
+
+### 2026-11-30 认领失败看不出真因（已修）
+
+负责人：「载体创建中断：还有 1 件载体没能建成」看不出真因，
+实际是妙手接口连续 20 分钟超时。
+
+- 新增 `carrier_service._upstream_failure_hint()`：把 `MiaoshouError.kind`
+  折成「妙手接口超时 / 响应超时 / 限流 / 连不上」等一句话结论
+- 件级重试用尽时带真因：「妙手接口响应超时，请稍后重试（…已自动重试 3 轮）」
+- **回执残缺单独处理**：妙手可能已建出草稿，劝重试会造重复草稿，
+  文案改成「请先到采集箱核对，勿重复操作」
+- 去掉「载体创建中断：」这层包装；技术原文放 `details["upstream"]`
+- 详见 `upstream-error-wording-2026-11-30.md`
+
 ## 待完成
 
 - [ ] 软删除恢复：被删除的商品可从"回收站"恢复（目前删了就没了）

@@ -18,6 +18,17 @@ import type {
 const CURRENT_SHOP_STORAGE_KEY = "aohuang.session.current-shop.v1";
 const OPERATOR_ID_STORAGE_KEY = "aohuang.operator.id";
 
+// 存档格式：`<accountId>:<shopId>`。
+//
+// 为什么必须带 accountId（2026-11-30 修「点过别人的店，切账号后默认认领
+// 到别人店里」）：shopId 只在妙手账号内唯一，两个账号可以有同号店铺，更常见
+// 的情况是选定店铺属于 A 账号，切到 B 账号后这一行仍被读出来 —— 顶部下拉
+// 显示 B 的店铺列表，但 currentShopId 还是 A 的，认领直接写进 A 的店。
+//
+// 老存档（只有 shopId、没有冒号）在读取时一律丢弃：无法判断它属于哪个账号，
+// 保守做法是当作「未选」，由界面回落到当前账号的第一家店铺。
+const SHOP_SCOPE_SEPARATOR = ":";
+
 function currentShopStorageKey(): string | null {
   let operatorId: string | null = null;
   try {
@@ -30,22 +41,44 @@ function currentShopStorageKey(): string | null {
   return operatorId ? `${CURRENT_SHOP_STORAGE_KEY}.${encodeURIComponent(operatorId)}` : null;
 }
 
-function readCurrentOperatorShop(): string | null {
+function readCurrentOperatorShop(accountId: string | null = null): string | null {
   const key = currentShopStorageKey();
   if (!key || typeof window === "undefined") return null;
+  let raw: string | null = null;
   try {
-    return window.localStorage.getItem(key);
+    raw = window.localStorage.getItem(key);
   } catch {
     return null;
   }
+  if (!raw) return null;
+  const at = raw.indexOf(SHOP_SCOPE_SEPARATOR);
+  // 老格式（无 accountId）不再信任：清除掉，让调用方按当前账号重选。
+  if (at <= 0) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // 清不掉也不影响本次判断。
+    }
+    return null;
+  }
+  const savedAccountId = raw.slice(0, at);
+  const savedShopId = raw.slice(at + 1);
+  if (!savedShopId) return null;
+  // 没有账号上下文时不返回任何店铺，避免「不知道是谁的店铺」被当成有效选择。
+  if (!accountId || savedAccountId !== accountId) return null;
+  return savedShopId;
 }
 
-function persistCurrentOperatorShop(shopId: string | null): void {
+function persistCurrentOperatorShop(shopId: string | null, accountId: string | null): void {
   const key = currentShopStorageKey();
   if (!key || typeof window === "undefined") return;
   try {
-    if (shopId) window.localStorage.setItem(key, shopId);
-    else window.localStorage.removeItem(key);
+    if (shopId && accountId) {
+      window.localStorage.setItem(
+        key, `${accountId}${SHOP_SCOPE_SEPARATOR}${shopId}`);
+    } else {
+      window.localStorage.removeItem(key);
+    }
   } catch {
     // 店铺选择写入失败不应阻断当前页面操作。
   }
@@ -54,16 +87,80 @@ function persistCurrentOperatorShop(shopId: string | null): void {
 export interface SessionState {
   /** 顶部下拉选中的店铺 id；null 表示未选 */
   currentShopId: string | null;
+  /** 这个店铺属于哪个妙手账号（与 currentShopId 成对，缺一不可） */
+  currentShopAccountId: string | null;
+  /**
+   * 选定店铺。accountId 必传 —— 只给 shopId 无法判断归属，
+   * 传 null 等于「清空选择」。
+   */
+  setCurrentShop: (shopId: string | null, accountId: string | null) => void;
+  /** 兼容旧调用点：不带账号时视为清空，防止再次出现无归属的店铺选择 */
   setCurrentShopId: (shopId: string | null) => void;
+  /** 账号切换后重新读存档：只有存档里记的账号与传入一致才会恢复店铺 */
+  syncCurrentShopFromStorage: (accountId: string | null) => void;
 }
 
+function readScopedShop(): { shopId: string | null; accountId: string | null } {
+  const rawKey = currentShopStorageKey();
+  if (!rawKey || typeof window === "undefined") {
+    return { shopId: null, accountId: null };
+  }
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(rawKey);
+  } catch {
+    return { shopId: null, accountId: null };
+  }
+  const at = (raw ?? "").indexOf(SHOP_SCOPE_SEPARATOR);
+  const accountId = at > 0 ? String(raw).slice(0, at) : null;
+  const shopId = readCurrentOperatorShop(accountId);
+  return shopId ? { shopId, accountId } : { shopId: null, accountId: null };
+}
+
+const initialScope = readScopedShop();
+
 export const useSessionStore = create<SessionState>((set) => ({
-  currentShopId: readCurrentOperatorShop(),
+  currentShopId: initialScope.shopId,
+  currentShopAccountId: initialScope.accountId,
+  setCurrentShop: (shopId, accountId) => {
+    const nextShopId = shopId && accountId ? shopId : null;
+    const nextAccountId = nextShopId ? accountId : null;
+    persistCurrentOperatorShop(nextShopId, nextAccountId);
+    set({ currentShopId: nextShopId, currentShopAccountId: nextAccountId });
+  },
   setCurrentShopId: (shopId) => {
-    persistCurrentOperatorShop(shopId);
-    set({ currentShopId: shopId });
+    // 迁移期兜底：没账号归属的写入无法持久化，只在内存里保留到下一次
+    // setCurrentShop 覆盖它。这样旧代码不会再把脏 shopId 写进存档。
+    set((state) => (shopId
+      ? { currentShopId: shopId, currentShopAccountId: state.currentShopAccountId }
+      : { currentShopId: null, currentShopAccountId: null }));
+    if (!shopId) persistCurrentOperatorShop(null, null);
+  },
+  syncCurrentShopFromStorage: (accountId) => {
+    const scoped = readScopedShop();
+    const shopId = scoped.accountId && scoped.accountId === accountId
+      ? scoped.shopId : null;
+    set({
+      currentShopId: shopId,
+      currentShopAccountId: shopId ? accountId : null,
+    });
   },
 }));
+
+/**
+ * 业务页取「当前账号下的当前店铺」。
+ *
+ * 直接用 `currentShopId` 是不安全的：它的值可能是上一个账号选中的店，
+ * 而页面上的 `accountId` 已经换了人。这里把两者绑在一起 —— 账号对不上
+ * 就返回 null，调用方走「请先选择店铺」的分支，绝不可能把认领/发布
+ * 静默落到别人的店里。
+ */
+export function useScopedShopId(accountId: string | null | undefined): string | null {
+  const shopId = useSessionStore((state) => state.currentShopId);
+  const shopAccountId = useSessionStore((state) => state.currentShopAccountId);
+  if (!shopId || !accountId || shopAccountId !== accountId) return null;
+  return shopId;
+}
 
 /* ================================================================== *
  * 成品仓库
@@ -200,7 +297,9 @@ export const useWordsStore = create<WordsState>((set) => ({
 
 /** Clear selections and shop context that must not carry across software users. */
 export function resetOperatorSessionUiState(): void {
-  useSessionStore.setState({ currentShopId: readCurrentOperatorShop() });
+  // 清掉内存态的店铺选择；存档里的账号归属校验交给 syncCurrentShopFromStorage，
+  // 由界面在拿到当前账号后调用 —— 这里不能凭空假设账号是谁。
+  useSessionStore.setState({ currentShopId: null, currentShopAccountId: null });
   useWarehouseStore.setState({
     page: 1,
     pageSize: 20,
