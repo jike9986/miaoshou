@@ -782,6 +782,9 @@ def _nfkc_view(text: str) -> tuple[str, list[tuple[int, int]]]:
     return current, source_spans
 
 
+TITLE_MAX_LEN = 255
+
+
 def clean_title(title: str, words: Iterable[tuple[str, str]]) -> tuple[str, list[str]]:
     """按词库清理标题：remove 直接删，review 只记录不改。"""
     text = str(title or "")
@@ -815,6 +818,21 @@ def clean_title(title: str, words: Iterable[tuple[str, str]]) -> tuple[str, list
                   lambda m: m.group(1) + " ", text)
     text = re.sub(r"^[\s\-–—·|/\,，、]+|[\s\-–—·|/\,，、]+$", "", text)
     text = re.sub(r"\s{2,}", " ", text)
+    # 妙手标题硬上限 255 字（2026-11-28）。
+    #
+    # 上游详情页标题经常 260+，删完违规词还是超。原先只在本地校验拦
+    # （`title_service._validate_title` 报「标题长度必须 1 到 255」），
+    # 批量自动化路径不跑那个校验，直接发给妙手 → 502
+    # 「产品标题长度不能超过:255,当前长度:262」，整件商品作废。
+    #
+    # 在这里统一截断：所有清理入口都会经过本函数，一处收口。
+    # 按字符数（妙手按字符计），优先在空格处断开，避免把英文单词切一半。
+    if len(text) > TITLE_MAX_LEN:
+        cut = text[:TITLE_MAX_LEN]
+        space = cut.rfind(" ")
+        if space >= TITLE_MAX_LEN - 20:
+            cut = cut[:space]
+        text = cut
     return text.strip(), removed
 
 

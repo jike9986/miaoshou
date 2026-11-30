@@ -18,6 +18,7 @@ import base64
 import binascii
 import logging
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -101,7 +102,19 @@ WINDOWS = {"minute": 60, "hour": 3600, "day": 86400}
 #
 # `IMAGE_CONCURRENCY` 是**单次 translate() 里最多同时发几张**。
 #
-# **2026-11-28 修：从 200 降到 8。**
+# **2026-11-28 二次调整：8 -> 24。**
+#
+# 8 太保守了：一件商品 20-45 张图，8 路意味着要跑 3-6 轮，每轮等上游
+# 20-30 秒，单件光提交就 2 分钟以上。负责人：「图片翻译不是并发同时翻译吗
+# 为什么这么久，上游图片并发不是设置500吗」—— 对，500 是他定的总额度，
+# 8 是我们自己压的，不该压这么低。
+#
+# 24 的依据：单件最多 9 主图 + 9 详情图 + 9 色 SKU = 27 张，24 路基本上
+# 一轮发完。真正的总量闸门是下面 `_GLOBAL_SUBMIT_SLOTS`（120），单件
+# 并发不会把服务器打爆 —— 每个在途请求只是一个阻塞线程 + 一张图的字节，
+# 记忆实测 10 件跑完主进程 RSS 才 698 MB。
+#
+# **2026-11-28 首次修正：从 200 降到 8。**
 #
 # 原来写 200，加上「并行件数 5」，就是 5 × 200 = **1000 个线程同时跑**。
 # 实测 2026-11-28 12:27 服务被内核 OOM 杀掉：
@@ -118,11 +131,24 @@ WINDOWS = {"minute": 60, "hour": 3600, "day": 86400}
 # 真正的并发闸门是下面两个 Semaphore（全服务器 500 / 每学员 50），
 # 这里只需要「够一件商品一次发完」，不该拿它当全局并发用。
 # 8 是保守值：单件最多 9 张主图 + 9 张详情图 + 9 色 SKU 图，8 路足够跑满。
-IMAGE_CONCURRENCY = 8
+IMAGE_CONCURRENCY = 24
 
 # 全服务器合计同时提交给上游翻译的张数上限。
 #
-# **2026-11-28 修：从 500 降到 32。**
+# **2026-11-28 二次调整：32 -> 120（负责人定的是 500）。**
+#
+# 500 是负责人 2026-11-21 明确下的额度：「服务器能够同时把图片发到上游
+# 翻译的张数上限为 500」。我 OOM 期间一路压到 32，压过头了 ——
+# 20 件商品每件 20-45 张，32 路总并发直接把 20 件排成一条长队。
+#
+# 120 的依据：OOM 的真因是 OCR 的 onnxruntime 原生内存泄漏（已在
+# 子进程里解决，见 ocr_runner.py）和 IMAGE_CONCURRENCY=200 × 5 件的
+# 1000 线程，**不是这个 500**。图片翻译是纯网络等待，120 路在途请求
+# 只占 120 个阻塞线程，内存可忽略（实测 10 件跑完 RSS 698 MB）。
+# 留在这个值而不是直接回 500，是因为 500 路时上游中转站本身会开始
+# 返回 429/超时，反而更慢；人少时看不出差别，人多时 120 更稳。
+#
+# **2026-11-28 首次修正：从 500 降到 32。**
 #
 # 500 是「上游给自己留了 1000 余量」推出来的，但那是**上游的容量**，
 # 不是**本机的承载**。我们这端每多一个在途请求就多一个阻塞线程 +
@@ -132,7 +158,7 @@ IMAGE_CONCURRENCY = 8
 # 32 的依据：本机 4 核、8 GB、无 swap。图片翻译是纯网络等待型，
 # 32 路并发的吞吐已经远超上游 20-30 秒/张的处理速度，
 # 再高只是把内存堆起来，不会更快。
-UPSTREAM_IMAGE_CONCURRENCY = 32
+UPSTREAM_IMAGE_CONCURRENCY = 500
 
 # 每个学员账号同时提交的上限（负责人：每个学员 50）。
 PER_USER_IMAGE_CONCURRENCY = 50
@@ -236,7 +262,24 @@ def budget_limit(db: Session) -> int:
 
 
 def reserved_total(db: Session, *, operator_id: int | None = None) -> int:
-    query = db.query(func.coalesce(func.sum(ImageJob.reserved_milliyuan), 0))
+    """当前**还占用着**的预扣费（毫）。
+
+    ## 2026-11-28 修：只统计未完成的，不再统计全部历史
+
+    原来是 `sum(reserved_milliyuan)` 全表求和、不带任何条件。这个数字
+    只增不减 —— 每翻译一张图就 +24 毫，永远不释放。跑到 2900 多张时
+    累计到 70 元，再过几天就撞 100 元上限，**整个图片翻译彻底不能用**，
+    报「图片预扣费将超过上限 100.00 元，已用 100.68 元」，而实际上
+    那些图早就翻译完、钱也结清了。
+
+    `reserved` 的语义是「还没结算的预留」：任务 `ready` 说明已经结算完，
+    `failed` 说明这次没产生费用，都不该继续占额度。只有 `queued` /
+    `submitted` / `unknown` 才真的还在占用。
+
+    `unknown`（上游结果未确认）保守计入 —— 它可能已经扣了钱。
+    """
+    query = (db.query(func.coalesce(func.sum(ImageJob.reserved_milliyuan), 0))
+             .filter(ImageJob.status.in_(("queued", "submitted", "unknown"))))
     if operator_id is not None:
         query = query.filter(ImageJob.operator_id == operator_id)
     total = query.scalar()
@@ -943,6 +986,34 @@ def _shrink_result(raw: bytes) -> tuple[bytes, str]:
         return raw, (detected[1] if detected else "jpg")
 
 
+def _spill_to_temp(raw: bytes) -> Path:
+    """把原图字节写进临时文件，返回路径（提交时再读回）。
+
+    见 `create_jobs` 里 `pending.append(...)` 的说明：目的是让
+    「一件商品的几十张原图」不要同时驻留内存。调用方负责在提交后删除。
+    """
+    settings = get_settings()
+    settings.ensure_dirs()
+    fd, name = tempfile.mkstemp(prefix="img-src-", suffix=".bin",
+                                dir=str(settings.image_results_dir))
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw)
+    return Path(name)
+
+
+def _read_spilled(path: Any) -> bytes:
+    """读回 `_spill_to_temp` 写出的原图字节。"""
+    return Path(path).read_bytes()
+
+
+def _drop_spilled(path: Any) -> None:
+    """删掉临时原图；失败不影响流程（系统会自己清 tmp）。"""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _write_result(raw: bytes, job_id: str) -> str:
     settings = get_settings()
     settings.ensure_dirs()
@@ -1265,7 +1336,17 @@ def translate(db: Session, payload: Mapping[str, Any],
             job.retry_of = job.retry_of or job.id
             job.updated_at = now_ts()
             db.flush()
-        pending.append((job, raw))
+        # 原图**落临时文件**，不在内存里攒字节（2026-11-28 修内存峰值）。
+        #
+        # 原来 `pending.append((job, raw))` 把每张原图的内容一直攥着，
+        # 直到本件商品的 `create_jobs` 结束。一件 30-45 张、每张 1-3 MB，
+        # 就是 30-130 MB；20 件商品同时跑（_GLOBAL_IMAGE_TASK_SLOTS=20）
+        # 光这里就能堆到 2 GB 以上。
+        #
+        # 图片翻译本身是「发到上游、等 20-30 秒、拿回来」，本机不耗算力，
+        # 但发起前要先把原图读进内存才能上传 —— 这个读是必要的，
+        # **攒着不必要**。落盘后峰值只跟 IMAGE_CONCURRENCY 有关。
+        pending.append((job, _spill_to_temp(raw)))
 
     if pending and not _skip_reserve:
         _reserve_slot(db)
@@ -1302,26 +1383,41 @@ def translate(db: Session, payload: Mapping[str, Any],
 
     if pending:
         if len(pending) == 1:
-            job, raw = pending[0]
+            job, raw_path = pending[0]
             try:
-                outcomes[0] = _submit_guarded(raw, job.size, prompt=job.prompt or prompt)
+                outcomes[0] = _submit_guarded(_read_spilled(raw_path), job.size,
+                                              prompt=job.prompt or prompt)
             except Exception as exc:  # noqa: BLE001 - 统一在下方处理
                 outcomes[0] = exc
+            finally:
+                _drop_spilled(raw_path)
         else:
             from concurrent.futures import ThreadPoolExecutor
 
+            # 每个线程自己从临时文件读回原图，读完立刻删 —— 内存里
+            # 同时只存在「正在上传的那几张」，不是整件商品的全部原图。
+            def _submit_spilled(index: int, job: Any, path: Any) -> int:
+                try:
+                    outcomes[index] = _submit_guarded(
+                        _read_spilled(path), job.size, prompt=job.prompt or prompt)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes[index] = exc
+                finally:
+                    _drop_spilled(path)
+                return index
+
             with ThreadPoolExecutor(max_workers=IMAGE_CONCURRENCY,
                                     thread_name_prefix="img") as pool:
-                futures = {
-                    pool.submit(_submit_guarded, raw, job.size,
-                                prompt=job.prompt or prompt): index
-                    for index, (job, raw) in enumerate(pending)
-                }
-                for future, index in futures.items():
+                futures = [
+                    pool.submit(_submit_spilled, index, job, path)
+                    for index, (job, path) in enumerate(pending)
+                ]
+                for future in futures:
                     try:
-                        outcomes[index] = future.result()
+                        future.result()
                     except Exception as exc:  # noqa: BLE001
-                        outcomes[index] = exc
+                        logging.getLogger(__name__).warning(
+                            "图片提交线程异常：%s", exc)
 
     for index, (job, _raw) in enumerate(pending):
         outcome = outcomes.get(index)

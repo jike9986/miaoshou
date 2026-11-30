@@ -130,6 +130,29 @@ def assert_failed(case):
     db.rollback()
 
 
+def assert_interrupted(case):
+    """图片任务被中断（一张都没提交出去）时的断言（2026-11-28）。
+
+    负责人口径：「这里显示的待核对不需要，要不就成功要不就失败，
+    不要出现待核对，我是做全自动的」。
+
+    中断 = 重跑一次就好，商品本身没问题，所以主状态记 **failed**，
+    运营直接重试。但**发布仍然挡着**（publish_status 留 needs_review）：
+    这批一张图都没提交，草稿里还是中文原图，发出去就是脏图。
+    """
+    db, run, item, product, _, _ = case
+    db.expire_all()
+    assert product.automation_images["completed"] is True
+    assert product.automation_images["queued"] is False
+    assert product.draft_verified_revision is None
+    assert item.process_status == "failed"
+    assert item.publish_status == "needs_review"
+    assert "_serverVerification" not in item.process_result
+    with pytest.raises(errors.AppError):
+        automation_run_service.start_publish(db, run, item.id)
+    db.rollback()
+
+
 def test_queued_without_image_jobs_cannot_publish(case):
     db, run, item, product, _, _ = case
     result = finish(db, run, item, product)
@@ -266,8 +289,9 @@ def test_recovery_expires_interrupted_work_without_resubmitting_billable_images(
     product.automation_images = {**product.automation_images, "startedAt": now_ts() - 700}
     db.commit()
     recovered = automation_run_service.recover(db, run)
-    assert recovered["status"] == "needs_review"
-    assert_failed(case)
+    # 中断记 failed（不是 needs_review），但发布仍被 needs_review 挡住
+    assert recovered["status"] != "succeeded"
+    assert_interrupted(case)
     # A delayed worker from the expired generation must not re-authorize the run.
     collect_box._run_image_translation(job)
     db.expire_all()

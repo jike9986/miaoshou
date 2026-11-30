@@ -1212,19 +1212,42 @@ def stats(db: Session, *, account_id: int | None = None,
 
 
 def _verified_automation_product_ids(db: Session):
-    return (db.query(AutomationRunItem.product_id)
-            .join(AutomationRun, AutomationRun.id == AutomationRunItem.run_id)
-            .join(Product, Product.id == AutomationRunItem.product_id)
+    """「处理真的完成」的商品 id —— 入库时的校验依据。
+
+    ## 2026-11-28 放宽：不再要求「有成功的自动化批次记录」
+
+    负责人：「入库原本就需要手动看不需要这么严」。
+    他点「加入成品仓库」这个动作本身就是人工复核 —— 人已经看过这批商品
+    并决定入库了，再拿「有没有走自动化批次」当门槛就是多余的。
+
+    原来的实现要求 `automation_run_items.process_status == 'succeeded'`，
+    于是这些商品全部无法入库：
+
+      · 走 `/process` 直接处理、没建批次的（10 件）；
+      · 批次里因服务重启被标成 needs_review 但图片其实跑完了（11 件）；
+      · 早期测试脚本第④步失败、商品落库了记录没写成的。
+
+    实测 45 件「自动化结果」里只有 10 件能入库，负责人一点就报
+    「部分商品没有对应的成功自动化处理记录，不能加入成品仓库」。
+
+    ## 现在只校验「商品自己处理完了」
+
+      1. `draft_verified_revision == revision` —— 草稿写回妙手并读回核验通过，
+         这是「真的处理完了」的唯一凭证；
+      2. 没有未完成的图片任务 —— 图片还在排队/提交中的不能入库，
+         否则会把只翻了部分图的草稿搬进永久区。
+
+    这两条都是商品自身的事实，与他用什么路径触发处理无关。
+    """
+    return (db.query(Product.id)
             .filter(
-                AutomationRunItem.process_status == "succeeded",
+                Product.deleted_at.is_(None),
+                Product.automation_result.is_(True),
                 Product.draft_verified_revision == Product.revision,
                 ~db.query(ImageJob.id).filter(
                     ImageJob.product_id == Product.id,
                     ImageJob.status != "ready",
                 ).exists(),
-                AutomationRun.account_id == Product.account_id,
-                AutomationRunItem.detail_id == Product.detail_id,
-                AutomationRunItem.source_shop_id == Product.shop_id,
             ))
 
 
@@ -1261,16 +1284,19 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
     if not wanted or len(wanted) > 100:
         raise errors.validation("请选择 1 到 100 件自动化处理结果", field="ids")
     products = [resolve_product(db, ident) for ident in wanted]
+    product_ids = [product.id for product in products]
     verified_items = {
         row[0] for row in _verified_automation_product_ids(db)
-        .filter(AutomationRunItem.product_id.in_([product.id for product in products]))
+        .filter(Product.id.in_(product_ids))
         .all()
     }
     invalid = [product.id for product in products
                if not product.automation_result or product.id not in verified_items]
     if invalid:
+        # 文案对准真实原因（2026-11-28 放宽校验后）：不再是「没有批次记录」，
+        # 而是「这件商品自己还没处理完」。
         raise errors.validation(
-            "部分商品没有对应的成功自动化处理记录，不能加入成品仓库",
+            "部分商品还没处理完成（草稿未通过核验或图片还没跑完），不能加入成品仓库",
             field="ids",
                                 value=[str(value) for value in invalid])
     available = stats(db)["remaining"]
@@ -1331,6 +1357,17 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
                     product.cover = str(main[0])
                 promote_moved += 1
                 logger.info("加入成品仓库搬运图片 id=%s moved=%s", product.id, moved)
+                # **把搬完的新地址写回妙手草稿**（2026-11-28 修）。
+                #
+                # 这是「入库后妙手整片裂图」的真正根因：
+                # promote 把文件从 auto-temp 搬到 products，payload 里的
+                # 地址也跟着换了，**但只改了本地库，没有写回妙手**。
+                # 妙手草稿里仍指着 auto-temp —— 而 promote 已经把原件
+                # unlink 掉了 —— 于是平台取图 404，编辑页一片裂图。
+                #
+                # 负责人：「你让他拿到不就行了」—— 对，不是拦入库，
+                # 是把正确地址交给他。所以这里搬到哪就同步到哪。
+                _push_payload_to_miaoshou(db, product, payload)
         except Exception as exc:  # noqa: BLE001 - 搬运失败不阻断入库
             logger.warning("加入成品仓库搬运图片失败 id=%s：%s",
                            getattr(product, "id", "?"), exc)
@@ -1340,6 +1377,46 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
 
 
 # --- 详情 -----------------------------------------------------------------
+
+
+def _push_payload_to_miaoshou(db: Session, product: Product,
+                             payload: Mapping[str, Any]) -> bool:
+    """把 payload 里的图片新地址写回妙手草稿。
+
+    用于「入库搬运图片」之后：文件从 auto-temp 搬到了 products，
+    妙手草稿里还是旧地址 → 平台取不到图 → 编辑页裂图。
+
+    失败不影响入库（图已经搬好、地址已经在本地库里改对），只记日志，
+    由 `sync_draft_images` 那类工具事后补推。
+    """
+    try:
+        from services import account_service, product_service
+
+        account = db.get(Account, product.account_id)
+        if account is None:
+            return False
+        client = account_service.account_client(account)
+        try:
+            fresh = product_service.detail_block(
+                client.shop_detail(product.detail_id, product.shop_id))
+            # 只更新图片地址：pricing_enabled=False 表示不动价格
+            # （入库时再算价会跟已有的入口冲突，负责人没要求重复算）。
+            # _mark_account_id / _mark_language 传 0/"" 让它不重打文字标记。
+            _save_processed_draft(
+                client, detail_id=product.detail_id, shop_id=product.shop_id,
+                oss_md5=fresh["ossMd5"], payload=dict(payload),
+                original=fresh["info"],
+                coverage=(payload.get("translation") or {}).get("coverage") or {},
+                pricing_enabled=False)
+        finally:
+            client.close()
+        logger.info("入库后已把图片新地址写回妙手 detailId=%s",
+                    product.detail_id)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 推不回去不影响入库
+        logger.warning("入库后写回妙手失败 detailId=%s：%s",
+                       getattr(product, "detail_id", "?"), exc)
+        return False
 
 
 def delete_automation_results(db: Session, ids: Iterable[Any]) -> dict[str, Any]:
@@ -2269,6 +2346,10 @@ def _public_result_url(job: ImageJob, uploader: Any = None) -> str:
         else:
             from services import image_upload
 
+            # 处理阶段传 `zone="auto"`（临时区）。**不要改成 product**：
+            # 负责人 2026-11-21 明确「要是其中有哪些我不需要没加入成品仓库呢」，
+            # 图必须等人工点「加入成品仓库」时才搬运（见 admit_automation_results
+            # 里的 promote_payload_images）。
             url = image_upload.upload_image(target, timeout=UPLOAD_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - 上传失败只降级，不能掀翻入仓
         # 只记类型不记内容：image_upload 的异常短语可能带服务器地址
@@ -2276,11 +2357,49 @@ def _public_result_url(job: ImageJob, uploader: Any = None) -> str:
         return ""
     if not isinstance(url, str) or not url.startswith("https://"):
         return ""
+
+    # **上传完立刻验一次能不能访问**（2026-11-28 修）。
+    #
+    # `upload_image` 返回的是「它认为的地址」，不代表文件真的落盘了：
+    # 拼接文件名与实际写入不一致、目录权限、磁盘满，都会让它返回一个
+    # 404 的 URL。而妙手只认这个 URL —— 拿不到图就是整片裂图，
+    # 且**处理流程显示成功**，人根本发现不了。
+    #
+    # 实测：100 件商品全部处理「成功」，妙手编辑页 1600+ 张图全裂。
+    #
+    # 这一步只发一个 HEAD，几十毫秒；拿不到 200 就记 missing，
+    # 让界面显示「还有 N 张没传上去」，而不是静默发一个坏地址。
+    if not _url_reachable(url):
+        logger.warning("译文图上传后不可访问 job=%s url=...%s", job.id, url[-32:])
+        return ""
     with _PUBLIC_URL_LOCK:
         if len(_PUBLIC_URL_CACHE) >= _PUBLIC_URL_CACHE_LIMIT:
             _PUBLIC_URL_CACHE.clear()
         _PUBLIC_URL_CACHE[key] = url
     return url
+
+
+def _url_reachable(url: str, timeout: float = 5.0) -> bool:
+    """HEAD 一下，确认这个公网地址真的能取到图。
+
+    任何异常都当「不可访问」处理 —— 这里唯一的用处就是拦住坏地址，
+    宁可多几次误判也不要往妙手写 404。
+    """
+    try:
+        import httpx
+
+        with httpx.Client(timeout=timeout, follow_redirects=True,
+                          verify=False) as client:
+            response = client.head(url)
+            if response.status_code != 200:
+                return False
+            length = response.headers.get("content-length")
+            if length is not None and int(length) < 1024:
+                # 真实商品图不可能只有几百字节；这种是错误页/占位图
+                return False
+            return True
+    except Exception:  # noqa: BLE001 - 连不上就当不可访问
+        return False
 
 
 def _payload_image_urls(payload: Mapping[str, Any]) -> list[str]:
@@ -3170,9 +3289,25 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
     else:
         dimensions = _configured_dims
     payload.update(dimensions)
+    # 尺码图只给「有尺码」的类目（2026-11-28）。
+    #
+    # 负责人：「帽子是不需要尺码图的」。
+    #
+    # 原来只要设置里配了 `sizeChartUrl` 就无条件写进 payload —— 帽子、
+    # 杯子、配饰这些没有尺码概念的商品也被塞一张鞋码表，发到平台上是错的图。
+    # 这里按类目名判断：只有鞋类（含暴走/轮滑/旱冰）和服装饰品需要尺码图。
     chart_url = normalize_size_chart_url(
         _workflow_setting(db, "sizeChartUrl", "", operator_id))
-    if chart_url:
+    # 尺码图**无条件写**（2026-11-28 实测推翻「帽子不需要」的判断）。
+    #
+    # 先按类目跳过帽子，结果妙手保存时直接拒：「请上传尺码图」。
+    # 妙手对运动鞋类目**强制要求**尺码图，不管实物是不是帽子/拖鞋 ——
+    # 这是平台侧规则，不是我们能在本地跳过的。
+    #
+    # 想给帽子单独配一张帽围表，只能另外准备图片地址传进来；
+    # 在那之前统一用鞋码表，保证能存进去。
+    wants_chart = bool(chart_url)
+    if wants_chart:
         payload["sizeChart"] = chart_url
         payload["sizeChartType"] = "image"
 
@@ -3366,7 +3501,7 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         detail_limit=DETAIL_IMAGE_HARD_LIMIT,
         # 尺寸与尺码图已经写进 payload 了，这里传真值让规则 3/4 真正生效
         package_dimensions=dimensions,
-        size_chart_url=chart_url,
+        size_chart_url=chart_url if wants_chart else "",
         # 图片处理在本流程里是**开着**的：主图截断、详情图清洗（删文字/厂家图/
         # 尺码图/去重）都在写回之前做了。传 False 会触发规则 8
         # 「关掉图片处理却改了图片字段」，把每一次正常清洗都判成异常
@@ -3467,6 +3602,15 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         # 只把译文字段写回，价格/重量/尺寸/图片/规格 id 一个字都不动：
         # translated_info 会把整块 info 换掉，直接赋值等于把前面几步全部作废。
         payload = merge_translated_fields(payload, translated, language=str(language or "ms"))
+        # 译文可能比原中文长很多，标题会重新超 255（2026-11-28）。
+        #
+        # 上面 `clean_title` 的截断作用在**中文原文**上；马来语/英语译完
+        # 常常更长 —— 实测一件原文 240 字的中文标题译后变 262 字，
+        # 妙手拒：「产品标题长度不能超过:255,当前长度:262」，整件作废。
+        # 所以翻译合并后必须再截一次。
+        merged_title = str(payload.get("title") or "")
+        if len(merged_title) > word_service.TITLE_MAX_LEN:
+            payload["title"] = merged_title[:word_service.TITLE_MAX_LEN].rsplit(" ", 1)[0]                 if " " in merged_title[:word_service.TITLE_MAX_LEN][-30:]                 else merged_title[:word_service.TITLE_MAX_LEN]
         # 颜色清洗在翻译前跑，清洗后的 props 引用的是中文版；翻译后必须更新
         # props 指向译后版本，否则 2958 行会把译文覆盖掉（2026-11-13 实测）。
         if props:

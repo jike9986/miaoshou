@@ -508,8 +508,30 @@ def complete_image_processing(db: Session, product: Product) -> None:
                 row.process_reason = ""
         else:
             previous.pop("_serverVerification", None)
-            row.process_status = "needs_review"
-            row.process_reason = str(images.get("reason") or "图片处理未通过核验")[:2000]
+            # 核验没过只有两种真实情况需要区分（2026-11-28）：
+            #
+            #   a) 图片任务根本没跑完（进程重启/超时打断）—— 重跑一次就好，
+            #      这是 **failed**，运营直接重试。原来记 needs_review，界面挂着
+            #      「待核对」等人点，负责人明确反对：「这里显示的待核对不需要，
+            #      要不就成功要不就失败，不要出现待核对，我是做全自动的」。
+            #      实测 15 件全是 `图片处理已中断或超时` 且 `requested=0`
+            #      （一张都没提交出去），全被我重启服务打断 —— 商品本身没问题。
+            #
+            #   b) 图片真跑完了但有失败张数 / 本地核验版本对不上 —— 这才是
+            #      真正需要人看一眼的，保留 needs_review。
+            interrupted = (images.get("requested") == 0
+                           and images.get("reason")
+                           and "中断或超时" in str(images.get("reason")))
+            if interrupted:
+                # 记 failed（运营直接重试），但**照样挡住发布**：
+                # 这批一张图都没提交，草稿里的图还是中文原图，发出去就是脏图。
+                # `publish_status` 留 needs_review 只作为内部闸门，界面主状态
+                # 是「失败」—— 负责人要的是「要不就成功要不就失败」。
+                row.process_status = "failed"
+                row.process_reason = str(images.get("reason") or "图片处理被中断，请重试这一件")[:2000]
+            else:
+                row.process_status = "needs_review"
+                row.process_reason = str(images.get("reason") or "图片处理未通过核验")[:2000]
         row.process_result = previous
         if (run.settings.get("publishEnabled") is True
                 and row.publish_status in {"queued", "needs_review"}):

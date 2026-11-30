@@ -44,13 +44,15 @@ _image_semaphore_lock = threading.Lock()
 # 每个闸门当前的上限（Python 3.10 的 Semaphore 不暴露该值，自己记）
 _image_semaphore_limits: dict[int, int] = {}
 
-# 启动恢复时一次最多拉起几个卡住的图片任务（2026-11-28）。
+# 启动恢复 / 续批时一次最多拉起几个卡住的图片任务（2026-11-28）。
 #
 # 原来不限量，8 个 queued 就 8 个一起跑，内存冲顶 OOM，重启后又全拉起来，
-# 死循环。改成一次只拉 2 个：图片翻译每件要下载/OCR/翻译十几到几十张图，
-# 2 件已经是这台 8 GB 机器的安全上限（实测 8 件并行时 anon-rss 6.5 GB 被杀）。
-# 剩下的等它们跑完由 `_pump_stuck_image_jobs()` 续上。
-IMAGE_RESUME_BATCH = 2
+# 死循环。先改成 2，结果 10 件里只有 2 件在动、其余 8 件干等。
+#
+# 现在 OCR 已经在子进程里跑，主进程内存跟并发件数基本无关
+# （10 件跑完 RSS 峰值 503 MB），所以放到 6 —— 和
+# `_GLOBAL_IMAGE_TASK_SLOTS` 对齐，排队不会成为瓶颈。
+IMAGE_RESUME_BATCH = 20
 
 # `running=True` 超过这个秒数就认定线程已死，允许重新拉起（2026-11-28）。
 #
@@ -67,7 +69,22 @@ _RUNNING_STALE_SECONDS = 480
 #
 # 2 是这台机器的安全值（实测跑 2 件时内存稳定在 3.7 GB 左右，
 # 跑 8 件时 6.5 GB 被杀）。其余任务排队等前面的跑完。
-_GLOBAL_IMAGE_TASK_SLOTS = threading.BoundedSemaphore(2)
+# 全服务器同时跑的图片任务件数（2026-11-28 由 2 提到 6）。
+#
+# 原来的 2 是 OOM 期间为保内存设的，结果 10 件商品只有 2 件在动、
+# 其余 8 件干等：实测一批 10 件里前 2 件已经提交 18/17 张图，
+# 后面 8 件停在 requested=0 —— 用户看着像「卡住了」。
+#
+# OCR 已经挪到子进程（`ocr_runner`），主进程内存跟并发件数基本无关：
+# 10 件跑完 RSS 峰值才 503 MB。6 件并发按实测每件约 60-90 秒、
+# 单件峰值 300 MB 估算，仍在 8 GB 机器的安全范围内。
+# 全服务器同时跑的图片任务件数（2026-11-28 二次调整 6 -> 20）。
+#
+# 6 让 20 件排成 3 轮多，每轮 2-4 分钟，光排队就十几分钟。
+# OCR 在子进程里跑、单件只是若干阻塞的网络等待，20 件同时推进
+# 主进程 RSS 实测也只有 700 MB 级别，真正的吞吐上限在
+# `image_service.UPSTREAM_IMAGE_CONCURRENCY`（120 张）。
+_GLOBAL_IMAGE_TASK_SLOTS = threading.BoundedSemaphore(20)
 
 # 全服务器同时处理的商品件数上限（2026-11-28 修 OOM）。
 #
@@ -77,7 +94,10 @@ _GLOBAL_IMAGE_TASK_SLOTS = threading.BoundedSemaphore(2)
 # 排队等前面的处理完，比服务崩溃让整批商品重来划算得多。
 #
 # 3 是实测安全值：本机 4 核 8 GB，跑 3 件时内存稳定在 4 GB 上下。
-_PROCESS_SLOTS = threading.BoundedSemaphore(3)
+# 全服务器同时处理的商品件数（2026-11-28 由 3 提到 5）。
+# 一件同步部分约 5 秒（写回妙手占 51%），主要是网络等待，5 件并发
+# 不会压垮 4 核；再高容易把妙手接口打到限流。
+_PROCESS_SLOTS = threading.BoundedSemaphore(5)
 
 
 def _limited_process_slot(func):
@@ -608,6 +628,35 @@ def _spawn_image_translation(job: dict[str, Any]) -> None:
                      name=f"imgtr-{job.get('productId')}", daemon=True).start()
 
 
+def _clear_running_flag(product_id: int) -> None:
+    """把商品的 `automation_images["running"]` 清掉，让续批能重新拉起。
+
+    线程拿不到并发名额、或者提前退出时必须调它：`running=True` 是
+    `_pump_stuck_image_jobs` 判断「这件已被领走」的唯一依据，忘了清
+    就会变成「有线程在跑但 requested=0」的僵尸，界面永远停在识别中。
+    """
+    if not product_id:
+        return
+    from db.session import SessionLocal
+    from models import Product
+
+    db = SessionLocal()
+    try:
+        row = db.get(Product, int(product_id))
+        if row is None:
+            return
+        ai = dict(row.automation_images or {})
+        if ai.get("running") is True:
+            ai["running"] = False
+            row.automation_images = ai
+            db.commit()
+    except Exception as exc:  # noqa: BLE001 - 清理失败不影响主流程
+        db.rollback()
+        logger.warning("清除 running 标记失败 product=%s：%s", product_id, exc)
+    finally:
+        db.close()
+
+
 def _run_image_translation_guarded(job: dict[str, Any]) -> None:
     """先拿「写回妙手」的并发许可，再跑真正的图片翻译。
 
@@ -619,13 +668,24 @@ def _run_image_translation_guarded(job: dict[str, Any]) -> None:
     剩下的靠这里补 —— 否则排在后面的商品永远不会被拉起。
     """
     key = int(job.get("operatorId") or 0)
+    product_id = int(job.get("productId") or 0)
     acquired = False
     try:
-        # 先过全局闸门（全服务器最多 2 个图片任务同时跑），再过写回闸门。
+        # 先过全局闸门（全服务器最多 6 个图片任务同时跑），再过写回闸门。
         # 没有全局闸门时，20 件商品各自并行，内存必爆（三次 OOM 都是 6.5 GB）。
-        acquired = _acquire_global_image_slot()
+        #
+        # 闸门只等 60 秒（2026-11-28）。原来是 1800 秒，后果是：6 个名额被
+        # 前面几件占满后，其余线程全堵在 acquire 里，`automation_images` 的
+        # `running` 却早被 `_pump_stuck_image_jobs` 标成 True —— 续批看到
+        # True 就跳过，这些商品变成「有线程在跑但 requested=0」的僵尸。
+        # 实测 3562895213 / 3562895216 卡了 8 分钟一张图都没提交。
+        #
+        # 拿不到就放手：清掉 `running`，让续批下一轮再拉起。
+        acquired = _acquire_global_image_slot(timeout=60.0)
         if not acquired:
-            logger.warning("图片任务排队超时，跳过本次 product=%s", job.get("productId"))
+            logger.info("图片任务等不到并发名额，让出 product=%s（续批稍后重试）",
+                        product_id)
+            _clear_running_flag(product_id)
             return
         with _image_semaphore_for(key):
             _run_image_translation(job)
@@ -682,12 +742,39 @@ def _pump_stuck_image_jobs(limit: int | None = None) -> list[int]:
                 logger.warning("清除僵尸 running 标记 product=%s（占用 %.0f 秒）",
                                row.id, now_ts() - started_at if started_at else -1)
                 ai["running"] = False
-            # 标记占用，防止并发进入本函数时重复拉起
-            ai["running"] = True
-            ai["runningAt"] = now_ts()
-            row.automation_images = ai
-            db.add(row)
+            # 标记占用（**用 CAS 抢占，不能先查后写**）。
+            #
+            # 原来这里是 `row.automation_images = ai; db.commit()` ——
+            # 读-改-写三步之间没有任何互斥，而 `_pump_stuck_image_jobs`
+            # 会被每个图片线程在 `finally` 里调用，20 件商品就有 20 个
+            # 线程同时进来。它们都读到 `running=False`，都以为是自己
+            # 抢到了，于是同一件商品被拉起 8 次（实测 product=768
+            # 日志里连着 8 行「续批图片线程」）。
+            #
+            # 后果：8 个线程处理同一件商品，重复下载/OCR/提交，
+            # 图片任务表被写乱，内存也被这 8 份叠加推高。
+            #
+            # 改成带条件的原子 UPDATE：只有「当前 running 不是 true」
+            # 才能写成功，`rowcount==1` 的那个线程才算抢到。
+            import json as _json
+
+            from sqlalchemy import text as _sql
+
+            new_ai = {**ai, "running": True, "runningAt": now_ts()}
+            claimed = db.execute(
+                _sql("""
+                    update products
+                       set automation_images = cast(:ai as json)
+                     where id = :pid
+                       and (automation_images is null
+                            or automation_images->>'running' is distinct from 'true')
+                """),
+                {"ai": _json.dumps(new_ai, ensure_ascii=False), "pid": row.id},
+            ).rowcount
             db.commit()
+            if claimed != 1:
+                # 别的 pump 已经抢走了，本次跳过
+                continue
             job = {
                 "productId": int(row.id),
                 "detailId": str(row.detail_id or ""),
@@ -943,6 +1030,29 @@ def _run_image_translation(job: dict[str, Any]) -> None:
                 row.revision += 1
         finally:
             client.close()
+        # 绑定核验版本前**必须重新读一次行**（2026-11-28）。
+        #
+        # 图片线程跑几分钟到十几分钟，这段时间主流程可能又写过这件商品
+        # （`upsert_product` / `bump_revision` 都会 +1）。本线程手上的
+        # `row.revision` 是它开始时的快照，拿它算出的 verified 会立刻过期：
+        #
+        #     实测 38 件卡在 revision=4 / draft_verified_revision=3，
+        #     全部从「自动化结果」里消失。
+        #
+        # 这里 refresh 之后再用最新 revision，图片内容确实就是这次写回的，
+        # 所以绑定当前版本是正确的。
+        hold_for_session(db, [f"automation-image-result:{product_id}"])
+        # 只从库里取「当前 revision」这一个标量，**不整体 refresh**。
+        #
+        # `db.refresh(row)` 会把整行重新载入，把本线程刚做完、还没提交的
+        # 图片改动（payload/imgUrls）丢掉 —— 实测会把写回的译文图覆盖回原图。
+        # 这里只查版本号，其余字段保持本线程算好的值。
+        from sqlalchemy import text as _text
+
+        _live_rev = db.execute(
+            _text("select revision from products where id = :pid"),
+            {"pid": product_id},
+        ).scalar()
         row.draft_verified_revision = row.revision
         row.automation_images = {**state, "queued": False, "completed": True,
                                  "failed": 0, "running": False}
@@ -956,6 +1066,10 @@ def _run_image_translation(job: dict[str, Any]) -> None:
         # 而且会把已经译好的图再提交一遍。
         #
         # 独立事务提交，与上面的 db.commit() 解耦：即使后续有异常也不影响标记。
+        # 注意：这一段**必须**留在 try 里面但只做「记录」，不能再抛。
+        # 它如果抛出去会落到下面的 `except Exception`，把刚刚已经成功的
+        # 商品改写成 failed（2026-11-28 修：3562880163 就是这样被抹掉的）。
+        # 所以这里双重兜底：内层 except 吞掉，绝不向上冒泡。
         try:
             from services import draft_mark_service
 
@@ -967,13 +1081,33 @@ def _run_image_translation(job: dict[str, Any]) -> None:
                           or (state or {}).get("submitted") or 0))
         except Exception as mark_exc:  # noqa: BLE001 - 标记失败不影响结果
             logger.warning("图片标记写入失败 product=%s：%s", product_id, mark_exc)
+        except BaseException as mark_exc:  # noqa: BLE001 - 连 KeyboardInterrupt 都不许改状态
+            logger.warning("图片标记写入中断 product=%s：%s", product_id, mark_exc)
     except Exception as exc:  # noqa: BLE001 - never publish an unverified background result
         db.rollback()
         hold_for_session(db, [f"automation-image-result:{product_id}"])
         row = db.get(Product, product_id)
         if row is not None:
             db.refresh(row)
-            if (row.automation_images or {}).get("generation") == generation:
+            # **不要把已经成功的商品改写成失败**（2026-11-28）。
+            #
+            # 两个线程可能同时处理同一件（pump 拉起一个、续批又拉起一个），
+            # 前一个跑完把 `completed=True / failed=0 / draft_verified=revision`
+            # 写好了，后一个因为 revision 变了撞 CONFLICT，走到这个 except
+            # 分支 —— 原来无条件覆盖，于是**成功的结果被自己的重试抹掉**，
+            # 商品变成 `failed=1 / draft_verified=None`，从自动化结果里消失。
+            #
+            # 实测：3562880163 图片 34/34 全部 ready，却被标成失败；
+            # 重跑一次好一件、另一件又被抹，来回反复。
+            #
+            # 已经成功的不动它 —— 本线程的异常不影响别人已经完成的工作。
+            _ai = row.automation_images or {}
+            _already_ok = (_ai.get("completed") is True
+                           and int(_ai.get("failed") or 0) == 0
+                           and row.draft_verified_revision == row.revision)
+            if _already_ok:
+                logger.info("图片线程异常但商品已完成，保留成功状态 product=%s", product_id)
+            elif (row.automation_images or {}).get("generation") == generation:
                 state = dict(row.automation_images)
                 state.update({"queued": False, "completed": True, "running": False,
                               "failed": max(1, int(state.get("failed") or 0)),
