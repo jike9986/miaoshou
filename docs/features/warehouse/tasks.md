@@ -209,35 +209,36 @@
 
 详见 `claim-progress-eta-2026-11-30.md` 第二版。
 
-### 2026-12-01 三客户并发认领：不是排队，是准备阶段没上限（已修）
+### 2026-12-01 三客户并发认领：不是排队，也没卡死（已修显示）
 
 负责人：「三个客户同时采集四百多个…好像就蒋新余的在弄，其他的要等这个
-弄完吗」+「一批就 200 的为什么不能一批多少个就多少个，超过 200 又要
-从头开始很慢」。
+弄完吗」+「一批就 200 的为什么不能一批多少个就多少个」。
 
-**不是排队。** Pacer 按 `{base}|{appKey}` 分组，三个客户三个 appKey
-互不影响，`run()` 也无全局锁。现场三条线程同时在 `do_poll` 等响应。
+结论三次修正，前两次都被负责人质疑推翻：
 
-真问题一：两个批次卡在 `stage=copying`、`created=0` 十几分钟。链路是
-公共箱无可用载体 → 链接池现采 → `fetch_items`(≤90s) +
-`wait_until_collected`(12×3s=36s) ≈ 126s/条 × `max_rounds=8` ≈ **17 分钟**，
-且中途不写数据库，界面一直是 0%。
+1. **不是排队** —— Pacer 按 `{base}|{appKey}` 分组，三个 appKey 互不影响，
+   `run()` 也无全局锁。这条成立。
+2. **「公共箱缺载体」是错的** —— 实测五账号各有 19~20 条 success，
+   且公共箱**按账号隔离**（`tools/probe_common_box_scope.py`，
+   五个账号返回内容和 ID 区间全不同）。
+3. **「卡死十几分钟」也是错的** —— 那段时间每分钟 57~96 次上游请求，
+   进程满负荷。`created=0` 只是「第 3 组刚进来、第一件还没建完」的
+   正常初始值，而这个字段每组重置，所以跨组必然闪一次 0%。
+   （`tools/probe_created_zero.py`）
 
-`request_timeout=90` 没兜住的原因：`httpx.Client(timeout=90.0)` 是分阶段
-超时（connect/read/write/pool 各自 90 秒），**没有端到端截止时间**，
-上游慢慢吐字节时永不触发。
+单件固定 5 次上游调用，一次都省不掉：`edit_common_collect_box_detail`
+（复制的是快照，必须复制前改链接，已幂等跳过相同的）+ `claimed` +
+`claim_to_shop`（多店铺不绑必报错）+ `get_shop_collect_item_info`
+（要 ossMd5 做乐观锁）+ `save_shop_collect_item_info`。
+× Pacer 0.9~1.5s ≈ 5~7 秒/件，这就是上限。
 
-修法：`COLLECT_TOTAL_BUDGET_SECONDS = 360`（整段 6 分钟硬上限，超了报
-「已建出 X / Y，请重试这 N 件」）、`connect` 压到 30 秒、进度事件新增
-`built/need/attempt/rounds/elapsed`，前端 `claimStageHint()` 显示
-「第 3 次尝试 · 已建出 0/还缺 100 · 已用 4 分 10 秒」。
+真正修的是**展示层**：`created` 归零改为 `built/need/attempt/elapsed`
+存活信号；速度改用 `groupStartedAt` 并扣首件预热；建载体加 6 分钟预算。
 
-真问题二：`category_trees` 是 `collect_and_fill_carriers` 的局部变量，
-每组重建（3~5 个上游调用）。已提到 `run()` 分组循环外跨组共享。
-100 件分组本身改不了 —— `len(items) > 100` 是妙手硬限制。
+顺带独立修掉：`httpx.Client(timeout=90.0)` 是分阶段超时不是端到端超时
+（connect 压到 30 秒 + 业务层预算）。**这条不是本次卡住的原因。**
 
-结果：蒋新宇那批 266 成功 / 1 失败（下游服务响应超时，结果未知不自动
-重试）。详见 `claim-concurrency-2026-12-01.md`。
+详见 `claim-concurrency-2026-12-01.md`。
 
 ## 待完成
 
