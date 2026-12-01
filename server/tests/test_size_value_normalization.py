@@ -37,6 +37,7 @@ from __future__ import annotations
 import pytest
 
 from services.warehouse_service import (
+    _drop_unrecognized_spec_values,
     DRAFT_SAVE_GATEWAY_RETRIES,
     OTHER_SPEC_LABEL,
     _extract_size_label,
@@ -98,17 +99,18 @@ class TestNormalizeSizeValues:
             "Tambahkan bahasa lain, ambil satu saiz lebih besar",
             "36码建议拍大一码",
         ])
-        changed = _normalize_size_values(payload)
-        assert changed == 3
-        for av in payload["skuPropertyList"][0]["attrValueList"]:
-            assert len(av["attrValue"]) <= MIAOSHOU_SPEC_LIMIT, av
-        assert payload["skuPropertyList"][0]["attrValueList"][2]["attrValue"] == "36"
+        _normalize_size_values(payload)
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert values == ["36"], "两档认不出的应被删除，只留 36"
+        for value in values:
+            assert len(value) <= MIAOSHOU_SPEC_LIMIT
 
     def test_labels_are_unique(self):
         payload = self._payload(["36码", "36码", "（乱码）"])
         _normalize_size_values(payload)
         values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
         assert len(set(values)) == len(values), f"重名会被妙手拒：{values}"
+        assert "（乱码）" not in values, "认不出的应被删除"
 
     def test_clean_values_untouched(self):
         payload = self._payload(["M(34-36)", "XL", "40"])
@@ -153,8 +155,8 @@ class TestConstants:
 # 供应商把整句产品描述填进了颜色字段，翻译后 60 多字符被妙手拒。
 
 from services.warehouse_service import (  # noqa: E402
+    _drop_unrecognized_spec_values,
     _first_color_word,
-    _normalize_color_values,
 )
 
 
@@ -195,95 +197,110 @@ class TestNormalizeColorValues:
             "Kasut berpelepah tebal dengan tapak getah [kasut tunggal]",
             "Hitam",
         ])
-        changed = _normalize_color_values(payload)
+        changed = _drop_unrecognized_spec_values(payload)
         assert changed == 1
         values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
-        assert values[0] == OTHER_SPEC_LABEL, "纯描述要用占位词"
-        assert values[1] == "Hitam", "正常颜色不能动"
-        assert all(len(v) <= 50 for v in values)
+        assert values == ["Hitam"], "纯描述应被删掉，正常颜色保留"
 
     def test_normal_colors_untouched(self):
         """★ 别把已经是好数据的颜色改坏（Beras hitam 这类有意义的值）。"""
         payload = self._payload(["Beras hitam", "Hitam", "Red"])
-        assert _normalize_color_values(payload) == 0
+        assert _drop_unrecognized_spec_values(payload) == 0
         values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
         assert values == ["Beras hitam", "Hitam", "Red"]
 
     def test_long_value_with_color_keeps_color_word(self):
         payload = self._payload(["Kasut sukan lelaki musim sejuk warna hitam " * 2])
-        _normalize_color_values(payload)
+        _drop_unrecognized_spec_values(payload)
         value = payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"]
         assert value == "Hitam"
         assert len(value) <= 50
 
     def test_labels_unique(self):
         payload = self._payload(["描述一", "描述二", "描述三"])
-        _normalize_color_values(payload)
+        _drop_unrecognized_spec_values(payload)
         values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
         assert len(set(values)) == len(values)
 
-    def test_size_dimension_untouched(self):
+    def test_good_size_value_kept(self):
         payload = {"skuPropertyList": [{
             "attrName": "Saiz", "attrId": "100007",
             "attrValueList": [{"attrValueId": "1", "attrValue": "36码建议拍大一码"}],
         }]}
-        assert _normalize_color_values(payload) == 0
-        assert payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"] == "36码建议拍大一码"
+        _drop_unrecognized_spec_values(payload)
+        # 36码 能认出码数 → 收敛成 36，而不是原文（原文翻译后会超长）
+        assert payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"] == "36"
 
     def test_attr_value_ids_preserved(self):
         payload = self._payload(["描述一", "描述二"])
         before = [av["attrValueId"] for av in payload["skuPropertyList"][0]["attrValueList"]]
-        _normalize_color_values(payload)
+        _drop_unrecognized_spec_values(payload)
         after = [av["attrValueId"] for av in payload["skuPropertyList"][0]["attrValueList"]]
         assert before == after
 
 
-class TestPlaceholderIsHonest:
-    """占位值必须一眼看出是「缺数据」，不能伪装成真实规格（2026-12-01）。
+class TestUnrecognizedValuesAreDropped:
+    """认不出的规格值**整档删除**，不出现任何占位（2026-12-01）。
 
-    现场：商品 3574266259 的尺码列表是 36/37/38/39/40/41/**7**，
-    负责人问「这种为什么有个7在上面」。那个 7 是序号占位（第 7 个），
-    但看上去就是尺码 7 —— 英码确实有 7，根本分不清是真数据还是系统编的。
+    负责人两次否掉占位方案：
+      · 序号占位 → 「这种为什么有个7在上面」（伪装成真实尺码）
+      · 「其他」占位 → 「怎么能是这个，要不删除也行，出现是什么意思」
+
+    结论：认不出的档位不该出现在商品规格里，直接删；引用它的 SKU 一起删。
     """
 
-    def test_size_placeholder_is_word_not_number(self):
-        payload = {"skuPropertyList": [{
-            "attrName": "Saiz", "attrId": "100007",
-            "attrValueList": [
-                {"attrValueId": str(i), "attrValue": v}
-                for i, v in enumerate(
-                    ["36", "37", "38", "39", "40", "41", "建议拍大一码"])
+    def _payload(self, color_values, size_values):
+        return {
+            "skuPropertyList": [
+                {"attrName": "Warna", "attrId": "100000", "attrValueList": [
+                    {"attrValueId": f"c{i}", "attrValue": v}
+                    for i, v in enumerate(color_values)]},
+                {"attrName": "Saiz", "attrId": "100007", "attrValueList": [
+                    {"attrValueId": f"s{i}", "attrValue": v}
+                    for i, v in enumerate(size_values)]},
             ],
-        }]}
-        _normalize_size_values(payload)
-        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
-        assert values[:6] == ["36", "37", "38", "39", "40", "41"]
-        assert values[6] == OTHER_SPEC_LABEL, (
-            f"第 7 档应该是占位词而不是数字，实际 {values[6]!r}")
-        assert not values[6].isdigit(), "占位值不能是纯数字"
+            "skuMap": {
+                f";c{ci};s{si};": {"price": "1.00"}
+                for ci in range(len(color_values))
+                for si in range(len(size_values))
+            },
+        }
 
-    def test_color_placeholder_is_word_not_number(self):
-        payload = {"skuPropertyList": [{
-            "attrName": "Warna", "attrId": "100000",
-            "attrValueList": [
-                {"attrValueId": "1", "attrValue": "厚底橡胶鞋底单鞋"},
-            ],
-        }]}
-        _normalize_color_values(payload)
-        value = payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"]
-        assert value == OTHER_SPEC_LABEL
-        assert not value.isdigit()
+    def test_field_case_drops_bad_size(self):
+        """★ 现场：36~41 正常、第 7 档是「建议拍大一码」→ 直接删第 7 档。"""
+        payload = self._payload(["Hitam"], ["36", "37", "38", "39", "40", "41", "建议拍大一码"])
+        dropped = _drop_unrecognized_spec_values(payload)
+        assert dropped == 1
+        sizes = [av["attrValue"] for av in payload["skuPropertyList"][1]["attrValueList"]]
+        assert sizes == ["36", "37", "38", "39", "40", "41"]
+        assert "其他" not in sizes and not any(s.isdigit() and len(s) == 1 for s in sizes[6:])
 
-    def test_multiple_placeholders_get_unique_suffix(self):
-        payload = {"skuPropertyList": [{
-            "attrName": "Warna", "attrId": "100000",
-            "attrValueList": [
-                {"attrValueId": "1", "attrValue": "描述一"},
-                {"attrValueId": "2", "attrValue": "描述二"},
-            ],
-        }]}
-        _normalize_color_values(payload)
-        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
-        assert values[0] == OTHER_SPEC_LABEL
-        assert values[1] != values[0], "重名会被妙手拒"
-        assert values[1].startswith(OTHER_SPEC_LABEL)
+    def test_skus_referencing_dropped_value_are_removed(self):
+        """★ 删规格值必须连 SKU 一起删，否则 key 指向不存在的值。"""
+        payload = self._payload(["Hitam", "Biru"], ["36", "建议拍大一码"])
+        _drop_unrecognized_spec_values(payload)
+        assert sorted(payload["skuMap"]) == [";c0;s0;", ";c1;s0;"]
+
+    def test_bad_color_dropped(self):
+        payload = self._payload(
+            ["Hitam", "Kasut berpelepah tebal dengan tapak getah [kasut tunggal]"],
+            ["36", "37"])
+        _drop_unrecognized_spec_values(payload)
+        colors = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert colors == ["Hitam"]
+        assert all("c1" not in key for key in payload["skuMap"])
+
+    def test_good_values_untouched(self):
+        """正常数据一个都不能动（Beras hitam 这类有意义的值）。"""
+        payload = self._payload(["Beras hitam", "Hitam"], ["36-37", "XL"])
+        assert _drop_unrecognized_spec_values(payload) == 0
+        colors = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert colors == ["Beras hitam", "Hitam"]
+
+    def test_all_bad_keeps_original_truncated(self):
+        """整维都认不出时不能删空（payload 会不合法），保留原文并截断。"""
+        payload = self._payload(["Hitam"], ["建议拍大一码", "another long prose about sizing"])
+        _drop_unrecognized_spec_values(payload)
+        sizes = [av["attrValue"] for av in payload["skuPropertyList"][1]["attrValueList"]]
+        assert len(sizes) == 2, "不能删空"
+        assert all(len(v) <= 50 for v in sizes)

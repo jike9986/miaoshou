@@ -3505,12 +3505,10 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         props = [p for p in (payload.get("skuPropertyList") or [])
                  if isinstance(p, dict)]
         logger.info("颜色值无中文，跳过颜色清洗 detailId=%s", detail_id)
-        _size_cleaned = _normalize_size_values(payload)
-        _color_normalized = _normalize_color_values(payload)
-        if _color_normalized:
-            logger.info("颜色值归一 %d 条 detailId=%s", _color_normalized, detail_id)
-        if _size_cleaned:
-            logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
+        _spec_dropped = _drop_unrecognized_spec_values(payload)
+        if _spec_dropped:
+            logger.info("规格值删除 %d 档认不出的 detailId=%s",
+                        _spec_dropped, detail_id)
         # === 自愈：把这次判断回写成标记（2026-11-27）===
         #
         # 负责人口径：「不是已经让你加了文字/图片是否处理的标记吗」。
@@ -3529,12 +3527,10 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
             site=str(info.get("site") or account.site or "")):
         props = _clean_color_props(payload)
         # 尺码值也要清：供应商在码数后面写销售建议，翻译后超 50 字符被妙手拒收。
-        _size_cleaned = _normalize_size_values(payload)
-        _color_normalized = _normalize_color_values(payload)
-        if _color_normalized:
-            logger.info("颜色值归一 %d 条 detailId=%s", _color_normalized, detail_id)
-        if _size_cleaned:
-            logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
+        _spec_dropped = _drop_unrecognized_spec_values(payload)
+        if _spec_dropped:
+            logger.info("规格值删除 %d 档认不出的 detailId=%s",
+                        _spec_dropped, detail_id)
     else:
         # 拿不到类目 attrId 就不要清洗颜色。
         #
@@ -4836,135 +4832,136 @@ def _first_color_word(text: str) -> str:
     return best[1]
 
 
-def _normalize_color_values(payload: dict[str, Any]) -> int:
-    """把颜色维度的取值收敛成「可识别的颜色」或序号占位（2026-12-01）。
+def _drop_unrecognized_spec_values(payload: dict[str, Any]) -> int:
+    """把「认不出是什么」的规格值**整档删掉**，连同引用它的 SKU（2026-12-01）。
 
-    ## 现场
+    负责人口径（2026-12-01）：
+      「怎么能是这个，要不删除也行，出现是什么意思」
 
-    负责人截图：
+    背景：尺码里有一档原值是「建议拍大一码」这类认不出码数的文案。
+    先是用序号占位 → 变成尺码 **7**，负责人问「这种为什么有个7在上面」
+    （英码确实有 7，分不清真假）。改成「其他」占位 → 负责人问
+    「出现是什么意思」——**规格里凭空多一个「其他」同样说不通**。
 
-        规格[Warna]、选项[Kasut berpelepah tebal dengan tapak getah
-        [kasut tunggal]] 长度超过50个字符
+    结论：这种档位根本不该出现在商品规格里。直接删。
 
-    供应商把**整句产品描述**填进了颜色字段。翻译成马来语后 60 多个字符，
-    妙手直接拒。这类值根本不是颜色，`clean_color_strict` 也认不出。
+    ## 删一档规格 = 同时删掉引用它的 SKU
 
-    ## 为什么不能只靠中文清洗
+    `skuMap` 的 key 是 attrValueId 拼的（";id1;id2;"），所以删掉一个
+    attrValueId 之后，所有 key 里含它的 SKU 都必须一起删 —— 否则 key
+    指向一个不存在的规格值，妙手会报「SKU 不存在」。
 
-    `_colors_need_chinese_cleaning` 的判据是「颜色值里有没有汉字」——
-    值已经是马来语时整段跳过清洗（那个判据有充分理由：拿中文规则去洗
-    马来语会把 `Beras hitam` 洗成 `Redmi`）。所以脏的马来语颜色值
-    会一路带到妙手。
+    ## 全部认不出时怎么办
 
-    ## 现在的口径（与尺码同一套）
+    如果某个维度所有档位都认不出，删空会让 payload 不合法。这时
+    保留原值（截到 50 字符内）并打 warning —— 明显是源数据有问题，
+    宁可让运营看到「建议拍大一码」这种原文，也不要凭空造一个规格。
 
-    1. 值 ≤ 50 字符**并且**含可识别颜色词 → 原样保留（不动正常数据，
-       避免把 `Beras hitam` 这类有意义的值改坏）；
-    2. 否则能取出颜色词 → 用颜色词（`Kasut ... hitam` → `Hitam`）；
-    3. 取不出颜色词（纯描述）→ 用序号占位，纯 ASCII 不会被翻译放大。
-
-    改 attrValue 不影响 SKU 结构（skuMap key 用 attrValueId 拼）。
+    返回删掉的规格值个数。
     """
-    changed = 0
-    for prop in (payload.get("skuPropertyList") or []):
-        if not isinstance(prop, dict):
-            continue
-        if _spec_kind(str(prop.get("attrName") or ""),
-                      str(prop.get("attrId") or "")) != "color":
+    props = [p for p in (payload.get("skuPropertyList") or [])
+             if isinstance(p, dict)]
+    if not props:
+        return 0
+    dropped_ids: set[str] = set()
+    dropped_count = 0
+
+    for prop in props:
+        kind = _spec_kind(str(prop.get("attrName") or ""),
+                          str(prop.get("attrId") or ""))
+        if kind not in {"size", "color"}:
             continue
         values = [av for av in (prop.get("attrValueList") or [])
                   if isinstance(av, dict)]
-        used: set[str] = set()
-        for index, av in enumerate(values):
+        keep: list[dict[str, Any]] = []
+        drop: list[dict[str, Any]] = []
+        for av in values:
             raw = str(av.get("attrValue") or "").strip()
-            color = _first_color_word(raw)
-            if raw and len(raw) <= 50 and color:
-                # 合规且确实是颜色：原样保留
-                label = raw
-            elif color:
-                label = color
+            if kind == "size":
+                label = _extract_size_label(raw)
+                if label is None:
+                    drop.append(av)
+                    continue
+                av["attrValue"] = label
             else:
-                # 认不出颜色：用「其他」占位，**不要用序号**
-                # （序号会伪装成真实颜色/尺码，见 OTHER_SPEC_LABEL 的说明）
-                label = OTHER_SPEC_LABEL
-            candidate = label
-            n = 2
-            while candidate in used:
-                candidate = f"{label}{n}"
-                n += 1
-            used.add(candidate)
-            if candidate != raw:
-                av["attrValue"] = candidate
-                changed += 1
-    return changed
+                color = _first_color_word(raw)
+                if not color:
+                    drop.append(av)
+                    continue
+                # 合规且确实是颜色 → 原样保留；超长 → 只取颜色词
+                av["attrValue"] = raw if len(raw) <= 50 else color
+            keep.append(av)
 
+        # 全部认不出：不能删空（会让 payload 不合法），保留原文并截到上限
+        if not keep and drop:
+            logger.warning(
+                "规格维度 %s 的 %d 档全部认不出，保留原文（截断到 50 字符）",
+                prop.get("attrName"), len(drop))
+            for av in drop:
+                av["attrValue"] = str(av.get("attrValue") or "")[:50]
+            keep = drop
+            drop = []
 
+        # 去重：同维度出现两个相同值，妙手报「选项名称重复」。
+        #
+        # 用「值(2)」这种后缀消歧，不用序号 —— 序号会伪装成真实规格
+        # （见 OTHER_SPEC_LABEL 的历史）。后缀只加在重复项上。
+        seen: dict[str, int] = {}
+        for av in keep:
+            label = str(av.get("attrValue") or "").strip()
+            if label not in seen:
+                seen[label] = 1
+                continue
+            seen[label] += 1
+            av["attrValue"] = f"{label}({seen[label]})"
+
+        if not drop:
+            continue
+        for av in drop:
+            ident = str(av.get("attrValueId") or "").strip()
+            if ident:
+                dropped_ids.add(ident)
+            dropped_count += 1
+        prop["attrValueList"] = keep
+        logger.info("规格维度 %s 删除 %d 档认不出的值 detailIds=%s",
+                    prop.get("attrName"), len(drop),
+                    [str(a.get("attrValue"))[:20] for a in drop])
+
+    if dropped_ids:
+        sku_map = payload.get("skuMap")
+        if isinstance(sku_map, dict):
+            for key in list(sku_map.keys()):
+                parts = [part for part in str(key).split(";") if part]
+                if any(part in dropped_ids for part in parts):
+                    del sku_map[key]
+                    logger.info("连带删除引用已删规格值的 SKU key=%s", key)
+        for prop in (payload.get("categorySaleAttrList") or []):
+            if not isinstance(prop, dict):
+                continue
+            values = [av for av in (prop.get("attrValueList") or [])
+                      if isinstance(av, dict)]
+            kept = [av for av in values
+                    if str(av.get("attrValueId") or "").strip() not in dropped_ids]
+            if len(kept) != len(values):
+                prop["attrValueList"] = kept
+    return dropped_count
 def _normalize_size_values(payload: dict[str, Any]) -> int:
-    """把尺码维度的取值**重新生成**成结构化短 token（2026-12-01）。
+    """尺码维度收敛：能认出码数就用码数，认不出的**整档删掉**。
 
-    ## 为什么改成「生成」而不是继续「清洗」
+    历史（为什么最后是「删」，不是「占位」）：
 
-    负责人：「这么多错误为什么，我已经修这个错误修了一个月了一直出现」。
+      · 0.1.62 用序号占位 → 尺码列表出现 `36 37 38 39 40 41 7`，
+        负责人：「这种为什么有个7在上面」——序号伪装成了真实尺码；
+      · 0.1.66 改成「其他」占位 → 负责人：「怎么能是这个，要不删除也行，
+        出现是什么意思」——规格里凭空多一个「其他」同样说不通。
 
-    根因是**颜色和尺码的待遇不一样**：
+    结论：认不出的档位根本不该出现在商品规格里，直接删（连同引用它的 SKU）。
+    具体实现在 `_drop_unrecognized_spec_values`，这里保留入口名，
+    让调用点与测试沿用。
 
-      · 颜色走 `color_service.clean_color_strict` + `normalize_colors`，
-        是**重新生成**的（剥营销词→取颜色词→翻译成 Warna 词），
-        生成结果天然短，所以很少出事；
-      · 尺码走 `_clean_size_values`，是**尽量剥一剥**，剥不掉就原样放行。
-        供应商换个写法就漏一次，翻译放大长度后必然超 50 字符。
-
-    所以一个月里修不完：每加一条正则，供应商就换一种写法。
-
-    现在的口径是「尺码值必须是一个码数 token，否则生成占位值」：
-
-      1. 能提取出码数 → 用提取结果（M(34-36) / XL / 36-37 / 40）；
-      2. 提不出（纯散文、乱码、空）→ 用序号占位（"1"、"2"…），
-         纯 ASCII 数字不会被翻译放大，长度必然合规；
-      3. 同维度去重，避免妙手报「选项名称重复」。
-
-    改 attrValue **不影响 SKU 结构**：`skuMap` 的 key 是 attrValueId 拼的，
-    不是文案。所以换文案只影响展示。
-
-    返回改动的条数。
+    返回删掉的档位数。
     """
-    changed = 0
-    for prop in (payload.get("skuPropertyList") or []):
-        if not isinstance(prop, dict):
-            continue
-        if _spec_kind(str(prop.get("attrName") or ""),
-                      str(prop.get("attrId") or "")) != "size":
-            continue
-        values = [av for av in (prop.get("attrValueList") or [])
-                  if isinstance(av, dict)]
-        used: set[str] = set()
-        for index, av in enumerate(values):
-            raw = str(av.get("attrValue") or "").strip()
-            label = _extract_size_label(raw)
-            if label is None:
-                # 提取不出码数：用**明确的占位词**，不要用序号。
-                #
-                # 用序号（原来的 `str(index+1)`）会伪装成真实尺码 —— 实测
-                # 3574266259 的尺码列表变成 36/37/38/39/40/41/**7**，
-                # 负责人当场问「这种为什么有个7在上面」。那个 7 其实是
-                # 序号，但看上去就是尺码 7（英码确实有 7），根本分不清
-                # 是真数据还是系统编的。
-                #
-                # 「其他」是诚实的说法：这件商品的这一档尺码源数据缺失。
-                # 它会随翻译变成 Lain/Other，长度仍是几个字符。
-                label = OTHER_SPEC_LABEL
-            # 去重：同维度重名妙手报「选项名称重复」。
-            # 撞名时继续往后借数字，但保留占位词前缀，一眼看出是占位。
-            candidate = label
-            n = 2
-            while candidate in used:
-                candidate = f"{label}{n}"
-                n += 1
-            used.add(candidate)
-            if candidate != raw:
-                av["attrValue"] = candidate
-                changed += 1
-    return changed
+    return _drop_unrecognized_spec_values(payload)
 
 
 def _has_chinese(text: Any) -> bool:
