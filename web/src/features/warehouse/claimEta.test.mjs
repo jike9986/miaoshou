@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claimEta, claimEtaText, formatDuration } from "./claimEta.ts";
+import { claimEta, claimEtaText, claimStageHint, formatDuration } from "./claimEta.ts";
 
 const T0 = 1_800_000_000_000; // 固定基准，毫秒
 const T0S = T0 / 1000;
@@ -176,4 +176,47 @@ test("formatDuration 说人话", () => {
   assert.equal(formatDuration(3900), "1 小时 5 分");
   assert.equal(formatDuration(null), "");
   assert.equal(formatDuration(Number.NaN), "");
+});
+
+// --- 采集阶段存活信号（2026-12-01）------------------------------------------
+// 现场：两个批次卡在 stage=copying、created=0 十几分钟，界面上只有一句
+// 「正在批量复制采集箱载体」，负责人问「其他的要等这个弄完吗」。
+
+test("★ 等妙手采集时报「第几次 / 共几次」", () => {
+  const hint = claimStageHint({
+    stage: "waiting", attempt: 4, rounds: 12, commonId: 123,
+  });
+  assert.match(hint, /第 4 \/ 12 次/);
+});
+
+test("★ 采集尝试超过一次时说出来（不是静默重试）", () => {
+  const hint = claimStageHint({
+    stage: "collect", attempt: 3, built: 0, need: 100, elapsed: 250,
+  });
+  assert.match(hint, /第 3 次尝试/);
+  assert.match(hint, /已建出 0 \/ 还缺 100 件/);
+  assert.match(hint, /已用 4 分 10 秒/);
+});
+
+test("第一次尝试不啰嗦（正常路径不该被这些字填满）", () => {
+  const hint = claimStageHint({
+    stage: "collect", attempt: 1, built: 0, need: 100, elapsed: 5,
+  });
+  assert.doesNotMatch(hint, /第 1 次尝试/);
+  assert.doesNotMatch(hint, /已用/, "5 秒不该提已用时间");
+});
+
+test("已用不到 90 秒不显示（避免正常件也被噪音占位）", () => {
+  const hint = claimStageHint({ stage: "collect", elapsed: 80 });
+  assert.doesNotMatch(hint, /已用/);
+});
+
+test("货源失败要说「正在换下一条」", () => {
+  const hint = claimStageHint({ stage: "link_failed", elapsed: 130 });
+  assert.match(hint, /换下一条/);
+});
+
+test("没有采集字段时返回空串（调用方不渲染）", () => {
+  assert.equal(claimStageHint(undefined), "");
+  assert.equal(claimStageHint({ stage: "saving", processed: 10 }), "");
 });

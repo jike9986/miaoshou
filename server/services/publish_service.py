@@ -1097,11 +1097,16 @@ def _find_template(db: Session, name: str | None,
 def publish(db: Session, payload: Mapping[str, Any], *,
             operator_id: int | None = None,
             _log_operator_id: int | None = None,
-            _claim_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+            _claim_progress: Callable[[dict[str, Any]], None] | None = None,
+            _category_trees: dict[str, Any] | None = None) -> dict[str, Any]:
     """POST /publish。发布不可撤销，所有守卫都在这里。
 
     学员可发布本人已认领的成品，或本人匹配自动化任务已核验的处理结果。
     定时任务（schedule_service.run_due）不传 operator_id，不属于学员发布。
+
+    `_category_trees`（2026-12-01）：跨组共享的类目树缓存。
+    `claim_job_service.run()` 把它提到分组循环外，一次认领只查一次类目树
+    而不是每组一次。267 件分 3 组能省下 2 次查询（每次 3~5 个上游调用）。
     """
     if payload.get("confirm") is not True:
         raise errors.AppError(errors.CONFIRM_REQUIRED,
@@ -1366,6 +1371,10 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                         progress_options = {"progress": report_claim_progress}
                     else:
                         progress_options = {}
+                    # 跨组共享类目树（2026-12-01）：调用方给了就复用，
+                    # 没给就让 collect_and_fill_carriers 本批自建。
+                    if _category_trees is not None:
+                        progress_options["category_trees"] = _category_trees
                     # 妙手接口偶发超时（下游服务响应慢/限流）时重试 2 次。
                     # 定时任务在后台跑，没人看着重试，一次超时就让整轮失败
                     # 体验很差；这里自己退避重试，把偶发问题吃掉。

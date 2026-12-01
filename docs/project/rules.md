@@ -887,3 +887,36 @@ ossMd5 做乐观锁）。
 
 `UPSTREAM_PACE_SECONDS` 也不要为了快降到 0 —— 2026-11-20 实测只快 12%，
 因为妙手收到密集请求会在服务端排队，客户端不睡就得在等响应时睡。
+
+## 并发不排队，先查 appKey 再下结论（2026-12-01 定）
+
+`Pacer` 按 `f"{base}|{appKey}"` 分组（`miaoshou.py: pacer_for`），
+不同妙手账号的请求互不影响；`claim_job_service.run()` 也没有全局锁。
+
+「三个客户同时跑，好像只有一个在动」**不是排队** —— 先查
+`accounts.app_key` 和批次的 `account_id`，再看各批次的 `updated_at`：
+空闲久的那几个是卡住了，不是等着。
+
+## httpx 的 timeout 不是端到端超时（2026-12-01 定）
+
+`httpx.Client(timeout=90.0)` 展开成 `Timeout(connect=90, read=90,
+write=90, pool=90)` —— 每个阶段各自计时，**没有整体截止时间**。
+上游只要每几十秒吐一点数据，read 超时永远不触发，连接可以挂很久。
+
+实测：认领批次卡在 200/267 十九分钟，线程停在 `do_poll`，
+而 `request_timeout` 是 90 秒。
+
+现在 `connect` 压到 30 秒，真正的端到端兜底放在业务层的整体预算上
+（`COLLECT_TOTAL_BUDGET_SECONDS`）。不要指望改 `request_timeout` 解决
+「一直不返回」的问题。
+
+## 长等待阶段必须上报存活信号（2026-12-01 定）
+
+任何可能跑几分钟的循环（采集等待、件级重试），进度事件都要带
+`built / need / attempt / rounds / elapsed` 中的适用项。
+
+原因：卡住的那十几分钟里界面只有「正在批量复制采集箱载体」一句，
+负责人无法判断是慢还是死了（「其他的要等这个弄完吗」）。
+
+前端用 `claimStageHint()` 渲染。注意别把噪音塞满正常路径：
+`attempt=1` 不显示，`elapsed < 90` 秒不显示。

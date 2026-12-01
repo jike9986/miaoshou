@@ -50,6 +50,12 @@ export interface ClaimProgressLike {
    * `offset + processed`，那样算出来的速度没有意义。
    */
   groupStartedAt?: number;
+  /** 采集阶段存活信号（2026-12-01）：已建出多少 / 还缺多少 / 第几次 / 共几次 / 已用秒数 */
+  built?: number;
+  need?: number;
+  attempt?: number;
+  rounds?: number;
+  elapsed?: number;
   warehouseId?: string;
 }
 
@@ -192,4 +198,50 @@ export function claimEtaText(eta: ClaimEta): string {
     return "正在建空草稿并写入第一件，通常每件几秒";
   }
   return `已完成 ${eta.done} 件，再几件就能估算出剩余时间`;
+}
+
+/**
+ * 采集/准备阶段那句补充说明（2026-12-01）。
+ *
+ * 背景：当天两个批次卡在 `stage=copying`、`created=0` 十几分钟，界面上
+ * 只有一句「正在批量复制采集箱载体」，负责人无法判断是慢还是死了
+ * （「好像就蒋新余的在弄，其他的要等这个弄完吗」）。
+ *
+ * 现在把后端上报的「已建出多少 / 第几次 / 已用多久」摊开说清楚：
+ *   · 还在正常尝试 → 「正在准备第 3 个货源（已用 2 分 10 秒）」
+ *   · 等妙手采集 → 「正在等妙手采集第 4/12 次」
+ *
+ * 返回空串表示这个阶段没什么可补的，调用方不要渲染。
+ */
+export function claimStageHint(progress: ClaimProgressLike | undefined): string {
+  if (!progress) return "";
+  const elapsed = asNumber(progress.elapsed);
+  const attempt = asNumber(progress.attempt);
+  const rounds = asNumber(progress.rounds);
+  const built = asNumber(progress.built);
+  const need = asNumber(progress.need);
+
+  const parts: string[] = [];
+  const stage = progress.stage;
+
+  if (stage === "waiting" && rounds !== undefined && attempt !== undefined) {
+    parts.push(`正在等妙手采集（第 ${attempt} / ${rounds} 次）`);
+  } else if (stage === "collect" || stage === "copying") {
+    if (attempt !== undefined && attempt > 1) {
+      parts.push(`第 ${attempt} 次尝试准备货源`);
+    }
+    if (need !== undefined && built !== undefined) {
+      parts.push(`已建出 ${built} / 还缺 ${need} 件`);
+    }
+  } else if (stage === "collect_failed" || stage === "link_failed") {
+    parts.push("这条货源准备失败，正在换下一条");
+  } else if (stage === "reuse") {
+    parts.push("复用已有草稿作为载体");
+  }
+
+  // 已用时间放在最后：超过 90 秒才说，短了没意义（正常一件只要几秒）。
+  if (elapsed !== undefined && elapsed >= 90) {
+    parts.push(`已用 ${formatDuration(elapsed)}`);
+  }
+  return parts.join(" · ");
 }

@@ -1267,9 +1267,27 @@ export interface BatchSettings {
     warehouseId?: string;
     /** 认领：已建出的空草稿数（复制阶段唯一有意义的进度，别处不用） */
     created?: number;
-    /** 认领：本组开始时间（秒级 epoch），用来算速度与预计剩余 */
-    startedAt?: number;
+    /**
+     * 认领：本组开始时间（秒级 epoch），与 `processed` 同源，用来算速度。
+     *
+     * 2026-12-01 从 `startedAt` 改名：它每组重置，而 `offset` 是跨组累计的，
+     * 两个量相除没有意义（第二组 30 件时拿「本组 60 秒」除以「累计 130 件」
+     * 会算出个位数秒/件）。
+     */
+    groupStartedAt?: number;
     detailId?: string;
+    /**
+     * 采集阶段的存活信号（2026-12-01 加）。
+     *
+     * 当天两个批次卡在 `stage=copying`、`created=0` 十几分钟，界面上只有
+     * 一句「正在批量复制采集箱载体」，分不清是慢还是死了。这几个字段让
+     * 界面能显示「第 3 次尝试、已建出 0 / 100、已用 4 分钟」。
+     */
+    built?: number;
+    need?: number;
+    attempt?: number;
+    rounds?: number;
+    elapsed?: number;
     /** 发布任务：当前发到第几个店铺 / 共几个店铺 */
     shopIndex?: number;
     shopTotal?: number;

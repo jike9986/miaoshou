@@ -347,7 +347,24 @@ class MiaoshouClient:
         self.timeout = get_settings().request_timeout
         self.proxy = system_proxy()
         # trust_env=True 让 httpx 认环境变量；系统代理（注册表）由上面显式传进去
-        self._client = httpx.Client(timeout=self.timeout, proxy=self.proxy, trust_env=True)
+        #
+        # ## 为什么不用裸 float 做 timeout（2026-12-01）
+        #
+        # `httpx.Client(timeout=90.0)` 展开成 Timeout(connect=90, read=90,
+        # write=90, pool=90) —— 每个阶段各自 90 秒，**没有整体截止时间**。
+        # 上游只要每隔几十秒吐一个字节，read 超时就永远不触发，连接可以挂
+        # 几十分钟。实测：认领批次 clm_5cc27deca106 卡在 200/267 整整 19 分钟，
+        # 线程停在 `do_poll` 等响应，而 `request_timeout` 是 90 秒 —— 看起来
+        # 「超时设了却没用」就是这个原因。
+        #
+        # 现在显式给 Timeout 对象：connect 压到 30 秒（建连本来不该 90 秒），
+        # read 保持 90 秒。真正兜住「慢慢吐字节」的是
+        # `carrier_service.collect_carriers` 的整体时间预算（见那里的
+        # COLLECT_TOTAL_BUDGET_SECONDS）—— httpx 本身没有端到端截止时间，
+        # 强行用线程看门狗会破坏连接池状态，不值得。
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, 30.0)),
+            proxy=self.proxy, trust_env=True)
         self._pacer = pacer_for(f"{self.base}|{app_key}") if pace else None
         self._breaker = breaker_for(f"{self.base}|{app_key}")
 

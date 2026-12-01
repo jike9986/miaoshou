@@ -379,6 +379,15 @@ def run(batch_id: str) -> None:
         body = dict((batch.settings or {}).get("request") or {})
         source_items = body.get("items") or []
         item_ids = [item.id for item in batch_service.items_of(db, batch_id)]
+        # 跨组共享的类目树缓存（2026-12-01）。
+        #
+        # 原来它在 `collect_and_fill_carriers` 里是局部变量，每组重建一次。
+        # 267 件分 3 组 = 多付 2 次类目树查询（每次约 3~5 个上游调用，
+        # 按 Pacer 0.9s 算约 3~5 秒 + 响应时间）。负责人问的
+        # 「200 超过那不是又要从头开始很慢啊」—— 就是这笔。
+        #
+        # 类目树在整个认领周期内不变（同一个站点），完全可以提出来共享。
+        category_trees: dict[str, Any] = {}
         for start in range(0, len(source_items), COPY_BATCH_SIZE):
             chunk = source_items[start:start + COPY_BATCH_SIZE]
             chunk_ids = item_ids[start:start + len(chunk)]
@@ -417,9 +426,17 @@ def run(batch_id: str) -> None:
                 # 于是复制跑了多久，界面上都是 0%，用户以为卡死（负责人：
                 # 「一直是0其实很慢，已经五分钟了还是显示这个」）。
                 # 现在把已建出的草稿数也存下来，界面能显示「已建出 X / N」。
+                #
+                # 2026-12-01 又补了几个「卡住时唯一能看的东西」：
+                #   · built / need  —— 已建出多少、还缺多少（采集阶段）
+                #   · attempt / rounds —— 第几次尝试 / 共几次（等妙手采集）
+                #   · elapsed       —— 本组已用多少秒（判断是不是吊死了）
+                # 现场那次两个批次卡在 0/67、0/100 十几分钟，界面上只有一句
+                # 「正在批量复制采集箱载体」，分不清是慢还是死了。
                 _progress.update({key: value for key, value in event.items()
                                   if key in {"stage", "processed", "verified", "saved", "failed",
-                                             "warehouseId", "created", "detailId"}})
+                                             "warehouseId", "created", "detailId",
+                                             "built", "need", "attempt", "rounds", "elapsed"}})
                 progress_db = SessionLocal()
                 try:
                     current = progress_db.get(Batch, batch_id)
@@ -457,7 +474,8 @@ def run(batch_id: str) -> None:
                 # direct student publish requests, while still attributing the
                 # resulting ledger rows to the job owner.
                 result = publish_service.publish(
-                    db, body, _log_operator_id=batch.operator_id, _claim_progress=report)
+                    db, body, _log_operator_id=batch.operator_id, _claim_progress=report,
+                    _category_trees=category_trees)
                 succeeded, failure_messages, known_outcome = _claim_chunk_outcome(
                     result, chunk)
                 if not known_outcome:

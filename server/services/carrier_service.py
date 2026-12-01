@@ -233,6 +233,26 @@ MAX_FAILURES = 2
 OFFER_URL_TEMPLATE = "https://detail.1688.com/offer/{offer}.html"
 COLLECT_SETTLE_SECONDS = 3.0
 COLLECT_SETTLE_ROUNDS = 12
+# 建载体阶段的整体时间预算（秒）。
+#
+# ## 为什么需要它（2026-12-01 现场）
+#
+# `request_timeout` 是 90 秒，但那是 httpx 的**单次读超时** —— 上游只要
+# 每隔几十秒吐一点数据，读超时永远不触发。当天三个客户的认领批次
+# （蒋新宇 acc=3 / 赖彩红 acc=4 / 奚佳玥 acc=8）同时跑，其中两个卡在
+# `stage=copying`、`created=0`：线程停在 `do_poll` 等响应，数据库里
+# 19 分钟没有更新，界面上是「200/267、0%」。
+#
+# 失败链是这样的：公共箱没有可用载体 → `common_id=None` → 走链接池
+# → 每条链接失败 = fetch_items(≤90s) + wait_until_collected(12×3s=36s)
+# ≈ 126 秒，`max_rounds=8` 一圈下来 **约 17 分钟**才放弃，
+# 而且中途不写数据库，用户完全看不出是在跑还是死了。
+#
+# 现在给整段建载体加 6 分钟硬预算：超了就带着「已建出多少 / 缺多少」
+# 明确报错，让人知道该重试哪几件，而不是干等。
+COLLECT_TOTAL_BUDGET_SECONDS = 360.0
+# 每条链接最多等多久（建连+采集等待），超过就换下一条，不在一条上吊死。
+COLLECT_PER_LINK_BUDGET_SECONDS = 90.0
 
 
 class CarrierError(errors.AppError):
@@ -492,13 +512,23 @@ def wait_until_collected(client: MiaoshouClient, common_id: int, *,
       · status=skip → 之前已采集过，同样可以认领；
       · status=fail → 真失败；
       · 查不到 / 详情接口报「商品采集中」→ 继续等。
+
+    ## 2026-12-01 补：等待过程要上报「第几次 / 共几次」
+
+    现场三个批次里两个卡在 `stage=copying`：公共箱没可用载体 → 走链接池
+    → 每条链接 fetch(≤90s) + 这里等 12 轮 × 3 秒 = 36 秒，`max_rounds=8`
+    一圈下来约 17 分钟，中途不写数据库，界面上一直是 0%。
+
+    12 轮本身没问题（采集确实要时间），问题是等待中不给进度。
+    现在每轮都带 `attempt / rounds`，界面能显示「正在等妙手采集第 3/12 次」。
     """
     for attempt in range(rounds):
         status = _box_status_from_list(client, common_id)
         if status:
             if progress:
                 progress({"stage": "waiting", "commonId": common_id,
-                          "status": status, "attempt": attempt + 1})
+                          "status": status, "attempt": attempt + 1,
+                          "rounds": rounds})
             if status in {"success", "collectsuccess", "skip"}:
                 return True
             if status in {"fail", "collectfail"}:
@@ -513,7 +543,8 @@ def wait_until_collected(client: MiaoshouClient, common_id: int, *,
                     return True
                 if progress:
                     progress({"stage": "waiting", "commonId": common_id,
-                              "status": "collecting", "attempt": attempt + 1})
+                              "status": "collecting", "attempt": attempt + 1,
+                              "rounds": rounds})
             else:
                 data = detail.get("data") or {}
                 info = data.get("editCommonCollectBoxDetail") or data
@@ -522,7 +553,8 @@ def wait_until_collected(client: MiaoshouClient, common_id: int, *,
                     return True
                 if progress and detail_status:
                     progress({"stage": "waiting", "commonId": common_id,
-                              "status": detail_status, "attempt": attempt + 1})
+                              "status": detail_status, "attempt": attempt + 1,
+                              "rounds": rounds})
         time.sleep(COLLECT_SETTLE_SECONDS)
     return False
 
@@ -795,7 +827,20 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
     url = ""
     failures = 0
     preferred_index = 0
+    budget_started = time.monotonic()
     while len(details) < count and failures < max_rounds:
+        # 整体预算：超了就明确报错，别让界面停在 0% 干等 17 分钟。
+        #
+        # 判据用「已建出多少 / 还缺多少」，用户能据此决定是重试那几件
+        # 还是换个店铺（2026-12-01 现场：两个批次卡在 0/67、0/100，
+        # 什么信息都没有）。
+        spent = time.monotonic() - budget_started
+        if spent > COLLECT_TOTAL_BUDGET_SECONDS:
+            raise CarrierError(
+                f"准备商品资料超时（已用 {spent / 60:.0f} 分钟，"
+                f"已建出 {len(details)} / {count} 件），"
+                f"请稍后重试这 {max(1, count - len(details))} 件",
+                available=len(details), required=count, spentSeconds=round(spent))
         # 先消耗 preferred（商品自己带的货源），用完了才轮到池子。
         if common_id is None and preferred_index < len(preferred):
             url = preferred[preferred_index]
@@ -818,10 +863,19 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
             common_id = find_in_common_box(client, offer) if offer else None
         if common_id:
             if progress:
-                progress({"stage": "reuse", "link": url, "commonId": common_id})
+                progress({"stage": "reuse", "link": url, "commonId": common_id,
+                          "built": len(details), "need": count - len(details),
+                          "attempt": failures + 1, "elapsed": round(spent)})
         else:
             if progress:
-                progress({"stage": "collect", "link": url, "need": count - len(details)})
+                # 带上「已建出 / 还缺」「第几次尝试」「已用多少秒」。
+                #
+                # 这几个字段是 2026-12-01 加的：卡死那次界面上只有
+                # 「正在批量复制采集箱载体（第 1–100 件）」这一句，
+                # 分不清是在跑还是死了。现在能看出「第 3 次尝试、已用 4 分钟」。
+                progress({"stage": "collect", "link": url, "need": count - len(details),
+                          "built": len(details), "attempt": failures + 1,
+                          "elapsed": round(spent)})
             try:
                 fetched = client.fetch_items([url])
             except MiaoshouError as exc:
@@ -846,7 +900,9 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 failures += 1
                 common_id = None
                 if progress:
-                    progress({"stage": "collect_failed", "link": url})
+                    progress({"stage": "collect_failed", "link": url,
+                              "built": len(details),
+                              "attempt": failures, "elapsed": round(spent)})
                 continue
 
         copies = min(count - len(details), 100)
@@ -2252,8 +2308,19 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                               progress: Callable[[dict[str, Any]], None] | None = None,
                               verify_readback: bool = False,
                               strict_readback: bool = False,
+                              category_trees: dict[str, Mapping[str, Any] | bool] | None = None,
                               ) -> dict[str, Any]:
-    """Create carriers while the consumer covers each one as soon as it arrives."""
+    """Create carriers while the consumer covers each one as soon as it arrives.
+
+    `category_trees`（2026-12-01）：跨组共享的类目树缓存。
+
+    原来它是本函数的局部变量，每次调用重建 —— 267 件分 3 组就多查 2 次，
+    每次 3~5 个上游调用（Pacer 0.9s/次）。负责人问「200 超过那不是又要
+    从头开始很慢啊」，指的就是这一类重复准备。
+
+    类目树在一个认领周期内不变（同一站点），由调用方
+    `claim_job_service.run()` 建一次、所有组共用即可。
+    """
     payload_list = list(payloads)
     if not payload_list:
         raise CarrierError("需要至少 1 个成品商品", required=1)
@@ -2316,7 +2383,9 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
     failure_details: list[dict[str, Any]] = []
     price_adjustments: list[dict[str, Any]] = []
     created: list[int] = []
-    category_trees: dict[str, Mapping[str, Any] | bool] = {}
+    # 类目树：调用方传了就复用（跨组共享），没传就本批自建。
+    if category_trees is None:
+        category_trees = {}
     while True:
         item = ready.get()
         if item is None:

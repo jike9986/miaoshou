@@ -12,7 +12,7 @@ import type {
 import { Badge, Button, Card, ErrorState, Progress } from "@/components/ui";
 import { useRefreshPublishLogs } from "@/lib/queries";
 import { toast } from "@/components/ui/toast";
-import { claimEta, claimEtaText } from "@/features/warehouse/claimEta";
+import { claimEta, claimEtaText, claimStageHint } from "@/features/warehouse/claimEta";
 
 const labels: Record<string, string> = {
   pending: "待开始", running: "进行中", done: "已完成", failed: "失败",
@@ -320,6 +320,16 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
                 {progress.warehouseId && ` · 当前商品 ${progress.warehouseId}`}
               </p>
             ) : active && done === 0 && !isPublishJob && <p className="mt-1 text-xs text-fg-muted">正在准备并导入商品，进度会在每批完成后更新。</p>}
+            {/* 采集/准备阶段的存活信号（2026-12-01）：
+                那次两个批次卡在「复制载体」十几分钟，界面上只有一句
+                「正在批量复制采集箱载体」，负责人问「其他的要等这个弄完吗」——
+                看不出是在跑还是死了。这里把「第几次尝试 / 已用多久」摊开。 */}
+            {active && !isPublishJob && (() => {
+              const hint = claimStageHint(progress);
+              return hint ? (
+                <p className="mt-1 text-xs text-fg-muted" role="status">{hint}</p>
+              ) : null;
+            })()}
             {job.status === "failed" && (
               <p className="mt-2 break-words text-sm text-danger-700">
                 {failureMessage || "任务未全部完成，请展开明细查看结果。"}
