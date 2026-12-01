@@ -27,9 +27,12 @@ FILES = [
     ("services/image_review_service.py",    "services/image_review_service.py"),
     ("services/readback_check.py",          "services/readback_check.py"),
     ("services/pre_save_check.py",          "services/pre_save_check.py"),
-    # 货源链接覆盖（2026-11-30 补）：认领时逐件改公共箱的 1688 链接，
-    # 也是「规格值超 255 字符」脏数据的夹取点。它原来**不在清单里** ——
-    # 改了也不会传到服务器，本地测通、线上跑旧代码，属于最难查的一类问题。
+    # 上游客户端与货源链接（2026-12-01 补）。
+    #
+    # `services/miaoshou.py` 一直不在清单里 —— 它装着 Pacer 节流、熔断、
+    # httpx 超时、签名这些最底层的改动，改了不传服务器 = 本地测通、线上跑
+    # 旧代码。同一天为了 source_link.py 踩过一次，这里是第二次，一起补上。
+    ("services/miaoshou.py",                "services/miaoshou.py"),
     ("services/source_link.py",             "services/source_link.py"),
     ("services/claim_job_service.py",        "services/claim_job_service.py"),
     ("services/warehouse_service.py",       "services/warehouse_service.py"),
@@ -53,7 +56,82 @@ def read_password() -> str:
     lines = [l.strip() for l in PASSWORD_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
     return lines[-1]
 
+
+# 本地有、但**故意不部署**的文件（测试、迁移脚本等）。
+# 这个名单是「部署清单覆盖检查」的豁免项，加之前想清楚为什么。
+SKIP_FILES = {
+    "core/config_local.py",
+}
+
+
+def check_manifest_covers_sources() -> list[str]:
+    """检查「最近改动过的 server/*.py」有没有被 FILES 清单漏掉。
+
+    ## 为什么需要这道闸
+
+    2026-11-30 和 2026-12-01 连续踩了两次同一个坑：
+
+      · `services/source_link.py` 不在清单里 —— 夹取 255 字符的修复没上线
+      · `services/miaoshou.py` 不在清单里 —— httpx 超时修复没上线
+
+    两次症状一模一样：本地测试全绿、`deploy_server.py` 打印「完成」、
+    线上跑的是旧代码。这是最难查的一类问题，所以部署前直接拦死。
+
+    ## 只查「改过的」，不是「全部」
+
+    服务器上本来就不是每个本地文件都有（migrations/api/models 那些是
+    随镜像走的，或者压根没在服务器上跑）。逐文件比对会报出 154 个噪音，
+    真正该拦的是「这次改了但忘了加清单」。
+
+    判据：`git status --porcelain` + `git diff --name-only HEAD~1`
+    交出的、`server/` 下改动过的 `.py`，减去已列进 FILES 的。
+    """
+    import subprocess
+
+    listed = {local_rel.replace("\\", "/")
+              for local_rel, _ in FILES} | SKIP_FILES
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain", "--", "server"],
+            cwd=str(LOCAL_BASE.parent), capture_output=True, text=True,
+            timeout=20).stdout
+        # 也看最近一次提交改了什么（部署通常在 commit 之后跑）
+        out += subprocess.run(
+            ["git", "diff", "--name-only", "HEAD~1", "--", "server"],
+            cwd=str(LOCAL_BASE.parent), capture_output=True, text=True,
+            timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []  # 拿不到 git 信息就不拦（别把部署卡死）
+
+    changed: list[str] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # porcelain 格式："M  server/services/x.py"；diff 格式：纯路径
+        path = line.split(maxsplit=1)[-1] if "\t" not in line else line
+        path = path.replace("\\", "/")
+        if not path.startswith("server/") or not path.endswith(".py"):
+            continue
+        rel = path[len("server/"):]
+        # 测试与本地工具不上服务器
+        if rel.startswith(("tests/", "scripts/", "_meas/")):
+            continue
+        changed.append(rel)
+
+    return sorted({p for p in changed if p not in listed})
+
+
 def main():
+    # 部署前先查清单完整性：漏文件比漏测试严重得多（静默生效失败）。
+    missing = check_manifest_covers_sources()
+    if missing:
+        print("！FILES 清单遗漏了这些源文件，部署会把旧代码留在服务器上：")
+        for rel in missing:
+            print(f"    {rel}")
+        raise SystemExit(
+            "请把它们加进 FILES（或加进 SKIP_FILES 并说明原因）后重跑。")
+
     pw = read_password()
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
