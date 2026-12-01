@@ -32,6 +32,12 @@ PUBLISH_STATUSES = {"not_requested", "queued", "running", "succeeded", "failed",
 #   · 真在跑的任务有 jobs/submitted 痕迹，根本走不到这里
 #   · 宁可设长一点 —— 误判放行会发脏图，误判拦住只是多等一会儿
 STALE_IMAGE_MARKER_SECONDS = 60 * 60
+# 整个 run 卡在 running 多久算「没人管了」，读取时自动 recover（2026-12-01）。
+#
+# 取 10 分钟：单件处理最慢也就几分钟；超过这个时长且没有任何件在跑，
+# 必然是恢复链断了（部署重启、客户端崩溃、上游中断后没人收尾）。
+# 比这更短会误伤「刚开始跑、第一件还没报状态」的正常任务。
+STALE_RUN_SECONDS = 10 * 60
 
 
 def recover_interrupted_runs_on_startup(db: Session) -> int:
@@ -313,7 +319,7 @@ def get(db: Session, run_id: str, operator: Operator) -> AutomationRun:
             # Treat a revoked run like a missing one so the old owner cannot
             # use its identifier to confirm that another user's history exists.
             raise errors.not_found(f"自动化运行 {run_id} 不存在", runId=str(run_id))
-    return run
+    return _heal_if_stale(db, run) or run
 
 
 def latest(db: Session, operator: Operator, *, account_id: Any,
@@ -330,7 +336,50 @@ def latest(db: Session, operator: Operator, *, account_id: Any,
         query = query.filter(AutomationRun.shop_id == str(shop_id))
     if not _teacher_or_admin(operator):
         query = query.filter(AutomationRun.owner_operator_id == operator.id)
-    return query.order_by(AutomationRun.created_at.desc(), AutomationRun.id.desc()).first()
+    run = query.order_by(
+        AutomationRun.created_at.desc(), AutomationRun.id.desc()).first()
+    return _heal_if_stale(db, run)
+
+
+def _heal_if_stale(db: Session, run: AutomationRun | None) -> AutomationRun | None:
+    """读取时顺手把「卡死的 running」修掉（2026-12-01）。
+
+    ## 为什么必须放在读路径上
+
+    负责人：「这个任务为什么还在还没修好」。
+
+    原来只有前端在**页面挂载时**调一次 `POST /{run_id}/recover`。
+    页面只要开着，或者用户切来切去没重新加载，就再没有任何东西去驱动
+    恢复 —— 那条 11-28 的 run 因此卡了 70 小时，界面一直「正在恢复上次任务」。
+
+    现在改成服务端自愈：任何一次读取（latest / get / list）发现
+    「status=running 但已经很久没动静」就跑一次 recover。
+    这样无论前端版本新旧、页面开多久，下次读取就自动归位。
+
+    判据（两条都要满足，避免误伤正在跑的任务）：
+      · 没有任何件处于 running / publish running / 真实图片排队中
+      · updated_at 超过 STALE_RUN_SECONDS
+    """
+    if run is None or run.status != "running":
+        return run
+    now = now_ts()
+    if (now - float(run.updated_at or 0)) < STALE_RUN_SECONDS:
+        return run
+    rows = _items(db, run.id)
+    if any(row.process_status == "running" or row.publish_status == "running"
+           for row in rows):
+        return run
+    if any(_row_images_pending(row, now=now) for row in rows):
+        return run
+    logger.warning("自动化任务 %s 卡在 running 已 %.0f 分钟，读取时自动恢复",
+                   run.id, (now - float(run.updated_at or 0)) / 60)
+    try:
+        recover(db, run)
+    except Exception:  # noqa: BLE001 - 自愈失败不能连累读取
+        db.rollback()
+        logger.warning("自动恢复任务 %s 失败", run.id, exc_info=True)
+        return db.get(AutomationRun, run.id)
+    return db.get(AutomationRun, run.id) or run
 
 
 def list_runs(db: Session, operator: Operator, *, account_id: Any,
