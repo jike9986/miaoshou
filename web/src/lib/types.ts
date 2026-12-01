@@ -615,6 +615,14 @@ export interface AutomationResultsImportResponse {
    * 只能一件件试。现在能入的先入，这里返回被跳过的，前端提示数量。
    */
   skipped?: string[];
+  /**
+   * 已经在成品仓库里的商品 id（2026-12-01）。
+   *
+   * 入库成功后 `automation_result` 会置成 False，原判定把它当成
+   * 「未处理完成」→ 再点入库就整批 400「都还没处理完成」。
+   * 现在单独回报，前端提示「已经在成品仓库里了」。
+   */
+  alreadyIn?: string[];
 }
 
 export type ProductSort = "savedDesc" | "savedAsc" | "priceAsc" | "priceDesc" | "titleAsc";

@@ -1361,25 +1361,54 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
         .filter(Product.id.in_(product_ids))
         .all()
     }
-    invalid = [product.id for product in products
-               if not product.automation_result or product.id not in verified_items]
+    # 已经在成品仓库里的商品：**不是**「未处理完成」（2026-12-01 终极修复）。
+    #
+    # ## 现场
+    #
+    # 负责人：「没有处理完成的为什么会出现在自动化结果这里，而且我看都处理
+    # 完成了啊为什么还是报错」，截图报「选中的商品都还没处理完成（草稿未
+    # 通过核验或图片还没跑完）」。
+    #
+    # 查库实证：那 19 件 `automation_result=False`、`group_name='雨鞋'`、
+    # `draft_verified_revision == revision`、`images.completed=True` ——
+    # **上一批已经成功加入成品仓库了**。
+    #
+    # 根因：`admit_automation_results` 用 `product.automation_result` 判断
+    # 「这件是否处理完成」，但入库成功时这个字段会被置成 False（表示「不再
+    # 属于待入库的自动化结果」）。于是：
+    #
+    #   入库成功 → automation_result=False → 再点入库 → 判定「未处理完成」
+    #   → 全批 400 失败
+    #
+    # 同一个字段背了两个相反的含义，这就是「一大堆问题」的结构性原因。
+    #
+    # 现在：已经入库的商品单独归到 `alreadyIn`，既不算失败也不重复入库，
+    # 前端提示「X 件已在成品仓库中」。既不误报，也不会把用户选的商品丢掉。
+    already_in = [product.id for product in products
+                  if not product.automation_result]
+    pending = [product for product in products if product.automation_result]
+    invalid = [product.id for product in pending
+               if product.id not in verified_items]
     # 未处理完的商品**跳过**，不再整批拒绝（2026-12-01）。
     #
     # 负责人：「为什么加入一直失败」，选 13 件确认加入反复失败。
-    #
-    # 原来是全有或全无：13 件里只要有 1 件图片还没跑完或草稿未核验，
-    # 整批抛 400「部分商品还没处理完成…不能加入成品仓库」。
-    # 用户根本不知道该去掉哪一件 —— 只能一件件试，反复失败。
-    #
-    # 现在：能入的先入，跳过未完成的，并把跳过的 id 与原因返回给前端。
-    # 这也符合负责人一贯口径（能上的先上，别让一件坏数据卡住整批）。
+    # 原来是全有或全无：只要 1 件图片没跑完或草稿未核验，整批 400，
+    # 用户不知道该去掉哪一件，只能一件件试。
     skipped = [str(pid) for pid in invalid]
     if skipped:
         logger.info("加入成品仓库跳过未处理完成的 %d 件：%s",
                     len(skipped), skipped[:10])
-        products = [p for p in products if p.id not in set(invalid)]
-        product_ids = [p.id for p in products]
+    products = [p for p in products
+                if p.id not in set(invalid) and p.id not in set(already_in)]
+    product_ids = [p.id for p in products]
     if not products:
+        # 一件都不剩，但其中有已入库的 → 那不是错误，直接如实回报。
+        if already_in:
+            logger.info("加入成品仓库：%d 件已在仓库中，无需重复入库",
+                        len(already_in))
+            return {"added": 0, "ids": [], "groupId": None, "promoted": 0,
+                    "skipped": skipped,
+                    "alreadyIn": [str(pid) for pid in already_in]}
         raise errors.validation(
             "选中的商品都还没处理完成（草稿未通过核验或图片还没跑完），"
             "等处理完再加入成品仓库",
@@ -1465,7 +1494,8 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
     return {"added": len(products), "ids": [str(product.id) for product in products],
             "groupId": group.id if group is not None else None,
             "promoted": promote_moved,
-            "skipped": skipped}
+            "skipped": skipped,
+            "alreadyIn": [str(pid) for pid in already_in]}
 
 
 

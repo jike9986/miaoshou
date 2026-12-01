@@ -1081,19 +1081,26 @@ export function WarehousePage() {
                       setAutomationSelected([]);
                       setImportDialogOpen(false);
                       setImportGroupId("");
-                      // 2026-12-01：未处理完的商品现在会被跳过，不再整批失败。
-                      // 必须明确告诉用户跳过了几件，否则他以为全进去了。
+                      // 2026-12-01：三种情况分开说，别让用户猜。
+                      //   · alreadyIn：已经在这批之前入过库了（不重复入）
+                      //   · skipped：图片没跑完 / 草稿未核验
+                      //   · added：这次真的进仓了
+                      const added = result.added ?? 0;
                       const skipped = result.skipped?.length ?? 0;
-                      if (skipped > 0) {
+                      const alreadyIn = result.alreadyIn?.length ?? 0;
+                      if (added === 0 && alreadyIn > 0) {
+                        toast.success(`这 ${alreadyIn} 件已经在成品仓库里了`);
+                      } else if (skipped > 0) {
                         toast.warning(
-                          `已加入 ${formatCount(result.added)} 件，${skipped} 件还没处理完已跳过`,
-                          {
-                            description:
-                              "跳过的商品等图片跑完、草稿核验通过后再加入即可。",
-                          },
+                          `已加入 ${formatCount(added)} 件，${skipped} 件还没处理完已跳过`,
+                          { description: "跳过的商品等图片跑完、草稿核验通过后再加入即可。" },
+                        );
+                      } else if (alreadyIn > 0) {
+                        toast.success(
+                          `已加入 ${formatCount(added)} 件，${alreadyIn} 件原本就在仓库里`,
                         );
                       } else {
-                        toast.success(`已加入成品仓库 ${formatCount(result.added)} 件`);
+                        toast.success(`已加入成品仓库 ${formatCount(added)} 件`);
                       }
                     },
                     onError: (error) =>

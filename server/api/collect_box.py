@@ -97,7 +97,22 @@ _GLOBAL_IMAGE_TASK_SLOTS = threading.BoundedSemaphore(20)
 # 全服务器同时处理的商品件数（2026-11-28 由 3 提到 5）。
 # 一件同步部分约 5 秒（写回妙手占 51%），主要是网络等待，5 件并发
 # 不会压垮 4 核；再高容易把妙手接口打到限流。
-_PROCESS_SLOTS = threading.BoundedSemaphore(5)
+_PROCESS_SLOTS = threading.BoundedSemaphore(8)
+
+# 2026-12-01 由 5 提到 8。
+#
+# 负责人：「这20个我看自动化结果里面都已经处理完成了为什么前面还是显示报错」。
+#
+# 查日志实证：三件同时在 18:11:17 结束，每件 `总=359374ms`，而分阶段耗时
+# 加起来只有 48 秒（拉详情 7.3s + 图片固化 13.4s + OCR 7.5s + 写回妙手 19.5s）
+# —— 剩下 **311 秒全在等这个信号量**。20 件争 5 个名额，后面的必然排队到
+# 300 秒以上，正好顶穿前端超时，被判成失败（后端其实还在跑、最后成功了）。
+#
+# 提到 8：OCR 已经在子进程里跑（`ocr_runner`），主进程内存跟并发件数关系很弱
+# （实测 10 件 RSS 峰值 503 MB）；真正的吞吐上限在
+# `image_service.UPSTREAM_IMAGE_CONCURRENCY`（120 张），这里放宽不会打爆上游。
+# 同时前端把 process 超时提到 600 秒、超时归为 needs_review 不再算失败，
+# 三层一起保证「排队久」不会再变成「报错」。
 
 
 def _limited_process_slot(func):

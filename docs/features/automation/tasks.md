@@ -77,3 +77,42 @@
 - [x] `image_service._submit` 的「图片格式须为 PNG、JPEG 或 WebP」加上实际字节头与预览日志——原来只报一句格式错误，查不出手上到底是什么（URL 后缀 .jpg 不代表内容是图，`_fetch_source` 会在多个候选间回退）。
 
 - [x] **`图片翻译失败：图片格式须为 PNG、JPEG 或 WebP`（2026-11-28）**：上游图床把 **GIF 存成 `.jpg` 后缀**。实测两例：`store-b1442e85...jpg` 内容是 43 字节的 `GIF89a` 1×1 占位图；`store-b663a8e4...jpg` 内容是 1.9MB 的 `GIF89a` 真图。翻译接口只收 PNG/JPEG/WebP，GIF 一律拒绝，整件商品的图片任务就失败（3562895506 失败 9 张）。改法：新增 `image_service._gif_to_jpeg()`，取第一帧转 JPEG（动图对商品图无意义），长边超 1200 一并缩；`_image_type` 增加 GIF 识别；`create_jobs` 提交前先转，`_submit` 内部再兜底转一次。实测 1.9MB GIF → 64KB JPEG，透明 GIF 白底合成正常。复跑 3562895506 从「失败 9 张」变成 **24/24 提交、失败 0**；3562895236 从失败 1 张变成 13/13、失败 0；日志格式错误归零。
+
+## 2026-12-01 根治「都处理完成了还报错」链路
+
+负责人：「没有处理完成的为什么会出现在自动化结果这里，而且我看都处理完成了
+啊为什么还是报错，能不能从根源解决不要再报错了」。
+
+### 一条导火索引爆一串错
+
+| 环节 | 现象 | 真因 |
+|---|---|---|
+| OCR 子进程 | `No module named 'services'` 退出码 3 | 脚本方式启动，`sys.path[0]` 是 `services/` |
+| 图片翻译 | 单件 21~26 张全翻 | OCR 挂了 → 纯图没被筛掉 |
+| process 请求 | `总=359374ms`，其中 311 秒在排队 | `_PROCESS_SLOTS=5`，20 件争 5 名额 |
+| 前端 | `请求超时，请稍后重试` | `timeoutMs=300_000` 被排队顶穿 |
+| 记录 | `process_status=failed`、`process_result={}` | 超时被当失败写库 |
+| 后端 | `images.completed=True, submitted==requested` | 后端其实跑完了 |
+| 入库 | 「都还没处理完成」 | `automation_result=False` 被当成未完成 |
+
+### 修法（四层，缺一层就会复发）
+
+1. `services/ocr_worker.py` 自己把 server 根目录补进 `sys.path`
+   —— 不依赖调用方配 PYTHONPATH，换 cwd/启动方式都不会退化。
+2. `_PROCESS_SLOTS` 5 → 8（OCR 已在子进程，主进程内存与并发无关）。
+3. 前端 process 超时 300s → 600s。
+4. 超时（TIMEOUT/ABORTED）归为 `needs_review`，不再写 `failed`。
+
+### 入库判定的字段语义冲突
+
+`automation_result` 同时背了两个相反含义：
+- True = 待入库的自动化结果
+- False = 已入库（不再待入库）
+
+于是「入库成功 → False → 再点入库 → 判未处理完成 → 整批 400」。
+
+修：拆出 `already_in`，单独回报 `alreadyIn`，前端提示「已经在成品仓库里了」。
+
+### 回归测试
+- `tests/test_admit_already_in.py`（3 条）
+- `tests/test_ocr_worker_syspath.py`（2 条）

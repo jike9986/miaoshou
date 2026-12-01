@@ -1554,14 +1554,38 @@ export function AutomationPage() {
       } catch (error) {
         if (scope !== executionScopeRef.current) { batchAborted = true; break; }
         retainedKeys.add(target.key);
-        const uncertain = processResponseReceived;
+        // ## 超时 ≠ 失败（2026-12-01 根治）
+        //
+        // 负责人：「这20个我看自动化结果里面都已经处理完成了为什么前面
+        // 还是显示报错」。查库实证：19 件的 `images.completed=True`、
+        // `submitted == requested`、`draft_verified_revision == revision`
+        // —— **后端的活全干完了**，但库里写的是
+        // `process_status='failed'`、`reason='请求超时，请稍后重试'`、
+        // `process_result={}`（空）。
+        //
+        // 原因：前端 `api.ts` 的 `DEFAULT_TIMEOUT_MS = 30_000`。图片翻译
+        // 单张 35~50 秒、一件 9 张图 50~60 秒，30 秒必然先超时。前端一超时
+        // 就 abort，走 catch → 记 failed。但后端线程没停，接着把图翻完了。
+        //
+        // 于是同一条数据两边矛盾：后端的图已完成，记录却是 failed。
+        // 用户看到「都处理完了还报错」，随后入库又被判「未处理完成」。
+        //
+        // 改法：把 TIMEOUT / ABORTED 归为**结果未知（needs_review）**，
+        // 不写 failed。真正失败（后端明确报错）才算 failed。
+        // needs_review 的语义是「等下次刷新按后端事实校正」，与
+        // 图片任务「已提交未回执」共用同一条恢复路径。
+        const timedOut = isApiError(error)
+          && (error.code === "TIMEOUT" || error.code === "ABORTED");
+        const uncertain = processResponseReceived || timedOut;
         if (uncertain) {
           setRun((prev) => ({ ...prev, needsReview: (prev.needsReview ?? 0) + 1 }));
         } else {
           failed += 1;
           failedKeys.push(target.key);
         }
-        const reason = apiErrorMessage(error);
+        const reason = timedOut
+          ? "处理超时，后台仍在继续；刷新后按实际结果校正"
+          : apiErrorMessage(error);
         const runId = persistentRunId.current;
         const itemId = persistentItems.current.get(target.key);
         if (runId && itemId) {

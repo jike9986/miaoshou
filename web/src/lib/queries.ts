@@ -1119,9 +1119,22 @@ export function useProcessCollectItem(): UseMutationResult<
       api.post<ProcessCollectResult, ProcessCollectRequest>(
         `/collect-box/${encodeURIComponent(detailId)}/process`,
         request,
-        // 处理含本地 OCR 筛选 + AI 图片翻译，9 张图约 50-60 秒；给足 5 分钟余量，
-        // 避免网络抖动时前端先超时、后端其实还在翻图而被误判成失败。
-        { timeoutMs: 300_000 }
+        // 处理含本地 OCR 筛选 + AI 图片翻译，正常一件 10~40 秒。
+        //
+        // **但批量时有排队**：后端 `_PROCESS_SLOTS = 5`（全服务器同时处理
+        // 5 件，防 OOM），20 件一起提交时后面的要等前面的让出名额。
+        // 实测有过 `总=359374ms`（6 分钟）的请求 —— 那不是干活慢，是在等
+        // 名额。原来给 300 秒，正好被这个排队时间顶穿：
+        //
+        //   前端 300 秒 abort → 记 failed「请求超时」
+        //   后端继续跑，359 秒把图翻完 → images.completed=True
+        //
+        // 于是同一条数据两边矛盾：后端全干完了，记录写着失败，随后入库
+        // 还被判「未处理完成」（负责人：「都处理完成了为什么还是报错」）。
+        //
+        // 给 10 分钟覆盖排队 + 实际处理。真超时了也不再算失败
+        // （AutomationPage 把它们归为 needs_review，按后端事实校正）。
+        { timeoutMs: 600_000 }
       ),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.collectBox.all });

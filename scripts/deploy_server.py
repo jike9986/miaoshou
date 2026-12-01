@@ -22,6 +22,11 @@ FILES = [
     ("services/carrier_service.py",         "services/carrier_service.py"),
     ("services/collect_box_service.py",     "services/collect_box_service.py"),
     ("services/image_service.py",           "services/image_service.py"),
+    # OCR 子进程入口：python 当脚本拉起时 sys.path[0] 是 services/，
+    # 曾经因此一直 "No module named 'services'"（2026-12-01 修）。
+    # 这个文件不在清单里就会被守卫拦下来（正是它该做的事）。
+    ("services/ocr_worker.py",              "services/ocr_worker.py"),
+    ("services/ocr_runner.py",              "services/ocr_runner.py"),
     ("services/image_store.py",             "services/image_store.py"),
     ("services/image_upload.py",            "services/image_upload.py"),
     ("services/image_review_service.py",    "services/image_review_service.py"),
