@@ -4471,6 +4471,17 @@ _COLOR_DIM_IDS = {"100000"}
 # 3 次 × 线性退避（15s / 30s / 30s）≈ 最多多等 75 秒。
 DRAFT_SAVE_GATEWAY_RETRIES = 3
 DRAFT_SAVE_GATEWAY_BACKOFF = 15.0
+
+# 规格值认不出时用的占位词（2026-12-01）。
+#
+# **不要用序号**：用 `str(index+1)` 会伪装成真实规格值 —— 实测商品
+# 3574266259 的尺码列表变成 36/37/38/39/40/41/**7**，负责人当场问
+# 「这种为什么有个7在上面」。那个 7 是序号，但看上去就是尺码 7
+# （英码确实有 7），分不清是真数据还是系统编的。
+#
+# 「其他」是诚实的说法：这一档规格的源数据缺失，需要人工确认。
+# 它会被翻译成 Lain / Other，长度仍是几个字符，不会撑爆 50 字符上限。
+OTHER_SPEC_LABEL = "其他"
 _SIZE_DIM_IDS = {"100007"}
 
 
@@ -4873,14 +4884,14 @@ def _normalize_color_values(payload: dict[str, Any]) -> int:
             elif color:
                 label = color
             else:
-                label = str(index + 1)
+                # 认不出颜色：用「其他」占位，**不要用序号**
+                # （序号会伪装成真实颜色/尺码，见 OTHER_SPEC_LABEL 的说明）
+                label = OTHER_SPEC_LABEL
             candidate = label
-            if candidate in used:
-                n = index + 1
-                candidate = str(n)
-                while candidate in used:
-                    n += 1
-                    candidate = str(n)
+            n = 2
+            while candidate in used:
+                candidate = f"{label}{n}"
+                n += 1
             used.add(candidate)
             if candidate != raw:
                 av["attrValue"] = candidate
@@ -4931,18 +4942,24 @@ def _normalize_size_values(payload: dict[str, Any]) -> int:
             raw = str(av.get("attrValue") or "").strip()
             label = _extract_size_label(raw)
             if label is None:
-                # 提取不出码数：用序号占位。纯数字，不会被翻译放大。
-                label = str(index + 1)
+                # 提取不出码数：用**明确的占位词**，不要用序号。
+                #
+                # 用序号（原来的 `str(index+1)`）会伪装成真实尺码 —— 实测
+                # 3574266259 的尺码列表变成 36/37/38/39/40/41/**7**，
+                # 负责人当场问「这种为什么有个7在上面」。那个 7 其实是
+                # 序号，但看上去就是尺码 7（英码确实有 7），根本分不清
+                # 是真数据还是系统编的。
+                #
+                # 「其他」是诚实的说法：这件商品的这一档尺码源数据缺失。
+                # 它会随翻译变成 Lain/Other，长度仍是几个字符。
+                label = OTHER_SPEC_LABEL
             # 去重：同维度重名妙手报「选项名称重复」。
-            # 撞名时**不要**用 "36-2" 这种拼法 —— 会被读成尺码区间。
-            # 改用序号（纯数字、短、明确），撞两次就继续往后借。
+            # 撞名时继续往后借数字，但保留占位词前缀，一眼看出是占位。
             candidate = label
-            if candidate in used:
-                n = index + 1
-                candidate = str(n)
-                while candidate in used:
-                    n += 1
-                    candidate = str(n)
+            n = 2
+            while candidate in used:
+                candidate = f"{label}{n}"
+                n += 1
             used.add(candidate)
             if candidate != raw:
                 av["attrValue"] = candidate

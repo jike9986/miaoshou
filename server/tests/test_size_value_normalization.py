@@ -38,6 +38,7 @@ import pytest
 
 from services.warehouse_service import (
     DRAFT_SAVE_GATEWAY_RETRIES,
+    OTHER_SPEC_LABEL,
     _extract_size_label,
     _normalize_size_values,
 )
@@ -197,7 +198,7 @@ class TestNormalizeColorValues:
         changed = _normalize_color_values(payload)
         assert changed == 1
         values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
-        assert values[0] == "1", "纯描述要用序号占位"
+        assert values[0] == OTHER_SPEC_LABEL, "纯描述要用占位词"
         assert values[1] == "Hitam", "正常颜色不能动"
         assert all(len(v) <= 50 for v in values)
 
@@ -235,3 +236,54 @@ class TestNormalizeColorValues:
         _normalize_color_values(payload)
         after = [av["attrValueId"] for av in payload["skuPropertyList"][0]["attrValueList"]]
         assert before == after
+
+
+class TestPlaceholderIsHonest:
+    """占位值必须一眼看出是「缺数据」，不能伪装成真实规格（2026-12-01）。
+
+    现场：商品 3574266259 的尺码列表是 36/37/38/39/40/41/**7**，
+    负责人问「这种为什么有个7在上面」。那个 7 是序号占位（第 7 个），
+    但看上去就是尺码 7 —— 英码确实有 7，根本分不清是真数据还是系统编的。
+    """
+
+    def test_size_placeholder_is_word_not_number(self):
+        payload = {"skuPropertyList": [{
+            "attrName": "Saiz", "attrId": "100007",
+            "attrValueList": [
+                {"attrValueId": str(i), "attrValue": v}
+                for i, v in enumerate(
+                    ["36", "37", "38", "39", "40", "41", "建议拍大一码"])
+            ],
+        }]}
+        _normalize_size_values(payload)
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert values[:6] == ["36", "37", "38", "39", "40", "41"]
+        assert values[6] == OTHER_SPEC_LABEL, (
+            f"第 7 档应该是占位词而不是数字，实际 {values[6]!r}")
+        assert not values[6].isdigit(), "占位值不能是纯数字"
+
+    def test_color_placeholder_is_word_not_number(self):
+        payload = {"skuPropertyList": [{
+            "attrName": "Warna", "attrId": "100000",
+            "attrValueList": [
+                {"attrValueId": "1", "attrValue": "厚底橡胶鞋底单鞋"},
+            ],
+        }]}
+        _normalize_color_values(payload)
+        value = payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"]
+        assert value == OTHER_SPEC_LABEL
+        assert not value.isdigit()
+
+    def test_multiple_placeholders_get_unique_suffix(self):
+        payload = {"skuPropertyList": [{
+            "attrName": "Warna", "attrId": "100000",
+            "attrValueList": [
+                {"attrValueId": "1", "attrValue": "描述一"},
+                {"attrValueId": "2", "attrValue": "描述二"},
+            ],
+        }]}
+        _normalize_color_values(payload)
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert values[0] == OTHER_SPEC_LABEL
+        assert values[1] != values[0], "重名会被妙手拒"
+        assert values[1].startswith(OTHER_SPEC_LABEL)
