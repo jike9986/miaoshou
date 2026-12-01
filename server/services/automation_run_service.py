@@ -1,6 +1,7 @@
 """Persistent run records for the collect-box automation screen."""
 from __future__ import annotations
 
+import logging
 import secrets
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -17,8 +18,20 @@ from models.product import Product
 from models.publish_log import PublishLog
 from services import account_service, operator_service, warehouse_service
 
+logger = logging.getLogger("aohuang.automation_run")
+
 PROCESS_STATUSES = {"queued", "running", "succeeded", "failed", "needs_review"}
 PUBLISH_STATUSES = {"not_requested", "queued", "running", "succeeded", "failed", "needs_review"}
+# `images.queued=true` 挂多久算僵尸残骸（2026-12-01）。
+#
+# 背景见 `_row_images_pending` 的 docstring：文本刚处理完、图片还没提交的
+# 那一瞬间，数据长得跟「卡了 70 小时的残骸」一模一样，只能靠时间区分。
+#
+# 取 60 分钟：
+#   · 正常中间态是秒~分钟级（提交图片任务是个本地操作 + 一次接口调用）
+#   · 真在跑的任务有 jobs/submitted 痕迹，根本走不到这里
+#   · 宁可设长一点 —— 误判放行会发脏图，误判拦住只是多等一会儿
+STALE_IMAGE_MARKER_SECONDS = 60 * 60
 
 
 def recover_interrupted_runs_on_startup(db: Session) -> int:
@@ -103,10 +116,7 @@ def _assert_account_access(db: Session, account: Account, operator: Operator) ->
 def _recompute(run: AutomationRun, rows: list[AutomationRunItem]) -> None:
     process = [row.process_status for row in rows]
     publish = [row.publish_status for row in rows]
-    images_queued = any(
-        row.process_status == "succeeded"
-        and isinstance((row.process_result or {}).get("images"), dict)
-        and row.process_result["images"].get("queued") is True for row in rows)
+    images_queued = any(_row_images_pending(row) for row in rows)
     if "running" in process or "running" in publish or images_queued:
         run.status = "running"
         run.finished_at = None
@@ -123,6 +133,79 @@ def _recompute(run: AutomationRun, rows: list[AutomationRunItem]) -> None:
         run.status = "completed"
         run.finished_at = now_ts()
     run.updated_at = now_ts()
+
+
+def _row_images_pending(row: AutomationRunItem, *, now: float | None = None) -> bool:
+    """这一件的图片任务是否还在进行中（run 该保持 running）。
+
+    ## 不能只看 `queued is True`（2026-12-01 修）
+
+    现场那条卡了 70 小时的 run（`arun_22251fd67cd44becb023d6ca`）里，
+    有一件的 `process_result["images"]` 是：
+
+        {"queued": true, "completed": false,
+         "requested": 0, "submitted": 0, "failed": 0, "jobs": []}
+
+    图片任务**从来没提交过**，只是 queued 标记被留成了 true。
+    `_recompute` 拿它判定「还在跑」→ run 永远 running → 前端永远
+    「正在读取上次任务记录…」，点开始处理弹「正在恢复上次任务」。
+
+    更根本的是 `recover()` 清的是 `product.automation_images`，
+    这里读的是 `row.process_result["images"]` —— **两份数据**。
+    product 那份早就 `queued=False, completed=True` 了，
+    于是 recover 每轮判定「不用修」，_recompute 每轮说「还在跑」，死循环。
+
+    ## 但「queued 且没有 jobs」本身是合法状态
+
+    `test_queued_without_image_jobs_cannot_publish` 钉住的是：
+    文本处理刚完成、图片还没提交的那一瞬间，run 必须保持 running，
+    而且**不许发布**（草稿里还是中文原图，发出去就是脏图）。
+
+    这跟上面那种僵尸残骸数据完全一样，只能靠**时间**区分：
+    正常中间态只存在几秒到几分钟，僵尸残骸会挂几小时。
+
+    所以：`queued=true` 且无提交痕迹时，只有超过
+    `STALE_IMAGE_MARKER_SECONDS` 才判定为残骸。
+    """
+    if row.process_status != "succeeded":
+        return False
+    result = row.process_result if isinstance(row.process_result, dict) else {}
+    images = result.get("images")
+    if not isinstance(images, Mapping) or not images.get("queued"):
+        return False
+    # 有实际提交痕迹 → 真的在跑，多点耐心
+    jobs = images.get("jobs")
+    if isinstance(jobs, (list, tuple)) and len(jobs) > 0:
+        return True
+    for key in ("submitted", "requested"):
+        value = images.get(key)
+        if isinstance(value, int) and value > 0:
+            return True
+    # 没有任何提交痕迹：可能只是「刚开始」，也可能是残骸 —— 看时间
+    at = now if now is not None else now_ts()
+    started = images.get("startedAt") or row.updated_at or 0
+    try:
+        started_f = float(started)
+    except (TypeError, ValueError):
+        started_f = 0.0
+    if started_f <= 0:
+        # 没有时间戳可用：保守当成还在跑（宁可多等，不要误判放行脏图）
+        return True
+    return (at - started_f) < STALE_IMAGE_MARKER_SECONDS
+
+
+def _row_has_only_stale_image_marker(row: AutomationRunItem, *,
+                                     now: float | None = None) -> bool:
+    """这一件的 images.queued 是不是挂太久没动静的僵尸标记。
+
+    跟 `_row_images_pending` 互为反面（时间维度）。
+    """
+    if not isinstance(row.process_result, dict):
+        return False
+    images = row.process_result.get("images")
+    if not isinstance(images, Mapping) or not images.get("queued"):
+        return False
+    return not _row_images_pending(row, now=now)
 
 
 def _items(db: Session, run_id: str) -> list[AutomationRunItem]:
@@ -381,6 +464,31 @@ def recover(db: Session, run: AutomationRun) -> dict[str, Any]:
             row.publish_status = "failed"
             row.publish_reason = "发布过程中断（服务重启或网络断开），请重试发布。"
             row.updated_at = now_ts()
+
+        # 清掉 process_result 里没跑完的图片标记（2026-12-01 修）。
+        #
+        # 上面那段只清 `product.automation_images`，但 `_recompute` 读的是
+        # `row.process_result["images"]` —— 两份数据。product 清干净了，
+        # row 这份还留着 queued=True，于是 recover 每轮都判定「不用修」、
+        # _recompute 每轮都说「还在跑」，run 永远出不来。
+        #
+        # 实测卡了 70 小时的那条 run 就是这种残骸：
+        #   {"queued": true, "requested": 0, "submitted": 0, "jobs": []}
+        # 图片任务根本没提交过，却把整个任务锁在 running。
+        #
+        # 这里把「挂超过 STALE_IMAGE_MARKER_SECONDS 且无提交痕迹」的残骸
+        # 清成已完成。刚进队列（几秒~几分钟）的不动 —— 那是正常中间态，
+        # 该保持 running 且**不许发布**（草稿里还是中文原图）。
+        if _row_has_only_stale_image_marker(row):
+            result = dict(row.process_result or {})
+            images = dict(result.get("images") or {})
+            images.update({"queued": False, "completed": True})
+            result["images"] = images
+            row.process_result = result
+            row.updated_at = now_ts()
+            logger.info(
+                "recover 清理 item %s 的僵尸图片标记（queued 无提交痕迹且已超时）",
+                row.id)
         elif row.process_status == "succeeded" and row.publish_status == "queued":
             process_result = row.process_result if isinstance(row.process_result, dict) else {}
             image_result = process_result.get("images")

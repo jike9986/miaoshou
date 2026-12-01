@@ -33,11 +33,15 @@ FILES = [
     # httpx 超时、签名这些最底层的改动，改了不传服务器 = 本地测通、线上跑
     # 旧代码。同一天为了 source_link.py 踩过一次，这里是第二次，一起补上。
     ("services/miaoshou.py",                "services/miaoshou.py"),
+    ("services/account_service.py",         "services/account_service.py"),
     ("services/source_link.py",             "services/source_link.py"),
     ("services/claim_job_service.py",        "services/claim_job_service.py"),
     ("services/warehouse_service.py",       "services/warehouse_service.py"),
     ("services/product_service.py",         "services/product_service.py"),
     ("api/sync.py",                         "api/sync.py"),
+    # 账号解绑端点（2026-12-01）：学员删自己绑定的妙手账号。
+    # 原来只有 AdminDep 的 DELETE，学员 403；新加的 /binding 端点在 auth.py。
+    ("api/auth.py",                         "api/auth.py"),
     ("services/publish_service.py",         "services/publish_service.py"),
     ("services/group_service.py",           "services/group_service.py"),
     ("api/system.py",                       "api/system.py"),

@@ -431,6 +431,49 @@ def _assert_member_product_access(db: Session, product: Product,
                               "无权访问其他学员的自动化处理结果", status=403)
 
 
+def _apply_visible_groups(db: Session, query, operator_id: int | None):
+    """套用受限分组过滤：非管理员看不到 restricted 分组里的商品。
+
+    ## 为什么抽成函数（2026-12-01）
+
+    这个过滤原来只写在 `list_products` 里，`stats()` 没写 —— 于是同一个
+    页面出现两个口径。实测：
+
+        受限分组 group 1/2/3 = 3 + 6 + 10 = 19 件   ← 学员看不到
+        其余商品                            = 480 件  ← 学员应该看到
+
+        学员看到「全部 499」= 480 + 19，多算了那 19 件。
+
+    界面上「全部 499」这个 chip 用的是 stats，全选也用同一份数据源，
+    于是学员虽然**看不到**那 19 件，却能通过全选把它们选上。
+    负责人：「学员账号虽然看不到隐藏的三个但是能在全选里面选择对应的鞋子啊，
+    为什么能看到」。
+
+    抽成一个函数，任何新的统计/列表口径都必须调它，否则又会漏。
+
+    注意 `group_access.visible_group_ids()` 返回的是**受限**分组 ID
+    （学员**看不到**的那些），所以用 `notin_`。老代码里把返回值叫 `visible`
+    是反的，容易读错方向。
+
+    `operator_id` 是 id 而不是对象 —— `visible_group_ids` 要 Operator 实例，
+    这里按 id 取一次（拿不到就当作无权限，宁可多滤不可漏滤）。
+    """
+    from services import group_access, operator_service
+
+    if operator_id in (None, ""):
+        return query
+    try:
+        viewer = operator_service.get(db, operator_id)
+    except Exception:  # noqa: BLE001 - id 非法或操作员已删除
+        # 取不到操作者：保守当成受限（只看到未分组商品），宁可多滤不可漏滤
+        return query.filter(Product.group_id.is_(None))
+    restricted = group_access.visible_group_ids(db, viewer)
+    if not restricted:
+        return query
+    return query.filter(or_(Product.group_id.is_(None),
+                            Product.group_id.notin_(restricted)))
+
+
 def _scope_member_products(db: Session, query, operator_id: int | None):
     if _is_member(db, operator_id):
         # automation_result=False 表示已进入共享成品仓库；此时不能按来源
@@ -783,12 +826,7 @@ def list_products(db: Session, *, page: int = 1, page_size: int = 24,
     #
     # 过滤放在 SQL 层而不是查出来再筛：分页总数、分组计数（facets）
     # 都要跟着一起变，只筛列表会导致「显示 20 件、总数 38 件」这种对不上的状态。
-    from services import group_access
-
-    visible = group_access.visible_group_ids(db, viewer)
-    if visible:
-        query = query.filter(or_(Product.group_id.is_(None),
-                                 Product.group_id.notin_(visible)))
+    query = _apply_visible_groups(db, query, operator_id)
     if category_id not in (None, ""):
         cid_value = str(category_id)
         if cid_value.isdigit():
@@ -1166,7 +1204,28 @@ def stats(db: Session, *, account_id: int | None = None,
           operator_id: int | None = None, account_claim_expr: Any = None,
           claim_account_id: Any = None) -> dict[str, Any]:
     """仓库统计。传 account_id 时只数当前账号的商品——
-    多账号共用一台机器时，「已认领 355 件」是全账号加总，用户分不清哪些是自己的。"""
+    多账号共用一台机器时，「已认领 355 件」是全账号加总，用户分不清哪些是自己的。
+
+    ## 2026-12-01：必须和 `list_products` 用同一套可见性口径
+
+    负责人反馈：「学员账号虽然看不到隐藏的三个但是能在全选里面选择对应的
+    鞋子啊，为什么能看到」，截图是「全部 499」。
+
+    实测（`tools/probe_member_group_leak.py`）：
+
+        学员 op=73 lee   stats 口径 = 499 件
+                         list  口径 =  19 件
+        差 480 件，全是受限分组（group 4/6/11/5/10）
+
+    原因：`_scope_member_products` 只过滤「来源任务归属」，**没有分组过滤**；
+    而 `list_products` 另有 `group_access.visible_group_ids`。
+    于是计数（499）和列表（19）两个口径不一致，界面上「全部 499」这个
+    chip 把学员根本看不到的 480 件算了进去 —— 全选用的是同一份数据源，
+    于是隐藏商品能被选上。
+
+    修法：这里补上与 `list_products` 相同的 `visible_group_ids` 过滤。
+    漏掉任何一个统计口径都会重新出现这个洞。
+    """
     base = active_query(db).filter(Product.automation_result.is_(False))
     member_view = _is_member(db, operator_id)
     if member_view:
@@ -1176,6 +1235,11 @@ def stats(db: Session, *, account_id: int | None = None,
         if account_claim_expr is None:
             account_claim_expr = _claim_expression(
                 _claim_account_keys(db, operator_id, claim_account_id))
+    # 受限分组过滤：与 list_products 保持一致（2026-12-01）。
+    #
+    # 不只对学员生效 —— `visible_group_ids` 自己会判断角色，
+    # 老板/管理员拿到 None（不过滤），所以这里直接套用即可。
+    base = _apply_visible_groups(db, base, operator_id)
     # 对学员来说 account_id 只是当前发布账号的权限校验；共享成品的
     # 数量、容量和可认领目录不应因来源账号不同而被切掉。
     if account_id is not None and not member_view:

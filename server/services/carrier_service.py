@@ -180,14 +180,62 @@ def _raise_price_to_reported_floor(payload: Mapping[str, Any], exc: MiaoshouErro
 
         # 从**人民币拿货价**算，不用当前价 —— 调用方会重试多轮，
         # 拿当前价当基准会复利滚价。
+        #
+        # ## `originPrice` 缺失时不能静默放弃（2026-12-01）
+        #
+        # 原来这里直接 `continue`，于是整件商品一个 SKU 都没改成功，
+        # 函数返回 None，妙手拿到的一直是原来那个低价 —— 每次都报
+        # 「本地展示价 18.71PHP 无法覆盖产品基础成本 225.50PHP」，
+        # 重试 12 轮全部失败。
+        #
+        # 实测（PHP 菲律宾站，acc=16 李小芳）：
+        #
+        #     purchase=15.85 → 225.51  抬价成功
+        #     purchase=23    → 259.96  抬价成功
+        #     purchase=None  → None    ← 静默失败，price 仍是 18.71
+        #
+        # 那一批 45 件全卡在这里。负责人：「多店铺的账号为什么一直卡住，
+        # 单店铺就能上」—— 跟店铺数无关，是这批商品的 skuMap 里没有
+        # originPrice（多半是旧数据或第三方导入的 payload）。
+        #
+        # 现在：拿不到拿货价就用当前价反推（当前价 ÷ 汇率 = 人民币），
+        # 反推不出来（越南盾这种单位太小、quantize 后归零）就直接抬到
+        # 妙手报的成本线 + 0.01 —— 这正是「刚好不报错」的定义。
         purchase = sku.get("originPrice")
-        if purchase in (None, ""):
-            continue
-        try:
-            purchase_d = Decimal(str(purchase))
-        except (InvalidOperation, TypeError, ValueError):
-            continue
-        if purchase_d <= 0:
+        purchase_d: Decimal | None = None
+        if purchase not in (None, ""):
+            try:
+                candidate = Decimal(str(purchase))
+                if candidate > 0:
+                    purchase_d = candidate
+            except (InvalidOperation, TypeError, ValueError):
+                purchase_d = None
+        if purchase_d is None and rate is not None and rate > 0:
+            # 当前价是外币，×汇率折回人民币当基准。
+            # 注意不要先 quantize 到 0.01：越南盾 18.71 × 0.000258 = 0.0048，
+            # 归零后就白算了（VN 站实测踩过）。
+            try:
+                purchase_d = current * rate
+            except (InvalidOperation, TypeError, ValueError):
+                purchase_d = None
+            if purchase_d is not None and purchase_d <= 0:
+                purchase_d = None
+
+        # 完全反推不出基准价：只要妙手给了成本线，就直接站到线上。
+        # 这是最后的兜底，保证「不报错」这个唯一目的能达成。
+        if purchase_d is None:
+            if floor is None:
+                continue
+            target = (floor + Decimal("0.01")).quantize(Decimal("0.01"))
+            if target <= current:
+                continue
+            if old_price is None:
+                old_price = current
+                new_price = target
+            sku["price"] = format(target, ".2f")
+            sku["priceIncludeVat"] = format(target, ".2f")
+            changed.append(str(key))
+            used_floor = True
             continue
 
         quoted_cny = (purchase_d * CLAIM_PRICE_BUMP).quantize(

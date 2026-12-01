@@ -767,6 +767,33 @@ def delete_account(account_id: str, db: DbSession,
     return result
 
 
+@router.delete("/accounts/{account_id}/binding", summary="解除自己与该账号的绑定")
+def unbind_account(account_id: str, db: DbSession,
+                   operator: OperatorDep) -> dict[str, Any]:
+    """学员用这个，管理员用下面的 `DELETE /accounts/{id}`。
+
+    2026-12-01 负责人：「学员删除不了连接妙手里面的账号为什么，没有权限」。
+
+    原来只有一个删除端点，且挂了 `AdminDep` —— 学员直接 403。但它背后是
+    `db.delete(account)`，删的是**全局账号行**：老师绑的、其他学员绑的
+    都会一起没。所以不能简单把 `AdminDep` 换成 `OperatorDep`。
+
+    现在拆成两个语义：
+
+        DELETE /accounts/{id}/binding  ← 学员：只删自己那行绑定
+        DELETE /accounts/{id}          ← 管理员：真删全局账号（保持原样）
+    """
+    require_writable(db)
+    with audit_service.guard(db, operator=operator, action="auth.unbind",
+                             target_kind="account", target_id=str(account_id)):
+        result = account_service.unbind_account(db, account_id, operator.id)
+    db.commit()
+    audit_service.record(db, operator=operator, action="auth.unbind",
+                         target_kind="account", target_id=str(account_id))
+    db.commit()
+    return result
+
+
 class RenameAccountRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
 

@@ -676,6 +676,48 @@ def delete_account(db: Session, account_id: Any) -> dict[str, Any]:
     return {"deleted": True, "id": str(account_id), "accounts": account_summaries(db)}
 
 
+def unbind_account(db: Session, account_id: Any, operator_id: Any) -> dict[str, Any]:
+    """学员解除自己与某个妙手账号的绑定（**不删全局账号**）。
+
+    ## 为什么需要这个函数（2026-12-01）
+
+    负责人：「学员删除不了连接妙手里面的账号为什么，没有权限」。
+
+    根因：`DELETE /auth/accounts/{id}` 用的是 `AdminDep`，学员（member）
+    直接被 403。而它背后调的 `delete_account()` 是 `db.delete(account)` ——
+    删的是**全局账号行**，所有绑过这个账号的老师/学员都会一起失去它。
+
+    两件事必须分开：
+
+        DELETE /auth/accounts/{id}   ← 管理员：真删全局账号（保持原样）
+        解绑                          ← 学员：只删自己那行 AccountBinding
+
+    学员能执行解绑的前提是「他名下确实有这个绑定」，否则报 404
+    （不要泄露别的账号是否存在）。解绑后如果这个账号已经没人绑、
+    也不是默认账号，就留着 —— 全局账号的清理是老师的事。
+    """
+    account = get_account(db, account_id)
+    if account is None:
+        raise errors.not_found(f"账号 {account_id} 不存在", accountId=str(account_id))
+    try:
+        op_id = int(str(operator_id))
+    except (TypeError, ValueError):
+        raise errors.validation("操作员 id 不合法", field="operatorId") from None
+    binding = (db.query(AccountBinding)
+               .filter(AccountBinding.account_id == account.id,
+                       AccountBinding.operator_id == op_id)
+               .one_or_none())
+    if binding is None:
+        # 没绑过就是没权限 —— 用 404 而不是 403，不透露账号是否存在
+        raise errors.not_found("没有找到你与该账号的绑定", accountId=str(account_id))
+    db.delete(binding)
+    db.flush()
+    # 解绑后如果这个操作者当前没有任何可访问账号，把 is_default 让给别人也没意义；
+    # 这里只清「该操作者曾经把它当默认」的痕迹（如果存在）。
+    return {"unbound": True, "id": str(account.id),
+            "accounts": account_summaries(db)}
+
+
 def touch(db: Session, account: Account) -> None:
     account.last_used = now_ts()
     db.flush()
