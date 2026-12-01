@@ -615,8 +615,6 @@ export interface AutomationResultsImportResponse {
    * 只能一件件试。现在能入的先入，这里返回被跳过的，前端提示数量。
    */
   skipped?: string[];
-  /** 入库后需要写回妙手图片地址的件数（已转后台，不再阻塞响应） */
-  pushPending?: number;
 }
 
 export type ProductSort = "savedDesc" | "savedAsc" | "priceAsc" | "priceDesc" | "titleAsc";
