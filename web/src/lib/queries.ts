@@ -511,7 +511,12 @@ export function useImportAutomationResults(): UseMutationResult<
     // groupId：入库时指定成品仓库的分组（分类）。不传表示不分组。
     mutationFn: ({ ids, groupId }) =>
       api.post<AutomationResultsImportResponse, { ids: string[]; groupId?: string | null }>(
-        "/warehouse/automation-results/import", { ids, groupId: groupId ?? null }),
+        "/warehouse/automation-results/import", { ids, groupId: groupId ?? null },
+        // 入库要搬图（每件 20~46 张从临时区搬到永久区），实测 20 件 31 秒。
+        // 默认 30 秒正好被顶穿 —— 后端其实已经成功入库，前端却 abort 弹
+        // 「加入成品仓库失败」（2026-12-01 现场：20:35:58 后端日志全部
+        // moved 完成，界面同时报失败）。给 5 分钟。
+        { timeoutMs: 300_000 }),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.warehouse.all });
       void client.invalidateQueries({ queryKey: queryKeys.groups.all });
