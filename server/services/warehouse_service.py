@@ -431,7 +431,8 @@ def _assert_member_product_access(db: Session, product: Product,
                               "无权访问其他学员的自动化处理结果", status=403)
 
 
-def _apply_visible_groups(db: Session, query, operator_id: int | None):
+def _apply_visible_groups(db: Session, query, viewer=None, *,
+                          operator_id: int | None = None):
     """套用受限分组过滤：非管理员看不到 restricted 分组里的商品。
 
     ## 为什么抽成函数（2026-12-01）
@@ -446,28 +447,34 @@ def _apply_visible_groups(db: Session, query, operator_id: int | None):
 
     界面上「全部 499」这个 chip 用的是 stats，全选也用同一份数据源，
     于是学员虽然**看不到**那 19 件，却能通过全选把它们选上。
-    负责人：「学员账号虽然看不到隐藏的三个但是能在全选里面选择对应的鞋子啊，
-    为什么能看到」。
+    负责人：「学员账号虽然看不到隐藏的三个但是能在全选里面选择对应的
+    鞋子啊，为什么能看到」。
 
     抽成一个函数，任何新的统计/列表口径都必须调它，否则又会漏。
 
-    注意 `group_access.visible_group_ids()` 返回的是**受限**分组 ID
-    （学员**看不到**的那些），所以用 `notin_`。老代码里把返回值叫 `visible`
-    是反的，容易读错方向。
+    ## 两种调用方式都要支持
 
-    `operator_id` 是 id 而不是对象 —— `visible_group_ids` 要 Operator 实例，
-    这里按 id 取一次（拿不到就当作无权限，宁可多滤不可漏滤）。
+    `list_products` 里已经解析好了 `viewer`（完整 Operator，角色决定能不能
+    看精品组）；`stats()` 手上只有 `operator_id`。两种都收。
+
+    **注意 `viewer=None` 时仍然要过滤**：`group_access.visible_group_ids`
+    对 None 返回「受限」，语义是「没有身份信息就没有特权」。抽函数时
+    不能因为拿不到对象就放行 —— 那会让学员（或未鉴权调用）直接看到
+    受限商品。第一版就是漏了这条，`test_member_list_excludes_restricted_products`
+    立刻挂了。
+
+    注意 `visible_group_ids` 返回的是**受限**分组 ID（学员看不到的那些），
+    所以用 `notin_`。老代码把返回值叫 `visible` 是反的，容易读错方向。
     """
     from services import group_access, operator_service
 
-    if operator_id in (None, ""):
-        return query
-    try:
-        viewer = operator_service.get(db, operator_id)
-    except Exception:  # noqa: BLE001 - id 非法或操作员已删除
-        # 取不到操作者：保守当成受限（只看到未分组商品），宁可多滤不可漏滤
-        return query.filter(Product.group_id.is_(None))
-    restricted = group_access.visible_group_ids(db, viewer)
+    op = viewer
+    if op is None and operator_id not in (None, ""):
+        try:
+            op = operator_service.get(db, operator_id)
+        except Exception:  # noqa: BLE001 - id 非法或操作员已删除
+            op = None
+    restricted = group_access.visible_group_ids(db, op)
     if not restricted:
         return query
     return query.filter(or_(Product.group_id.is_(None),
@@ -826,7 +833,7 @@ def list_products(db: Session, *, page: int = 1, page_size: int = 24,
     #
     # 过滤放在 SQL 层而不是查出来再筛：分页总数、分组计数（facets）
     # 都要跟着一起变，只筛列表会导致「显示 20 件、总数 38 件」这种对不上的状态。
-    query = _apply_visible_groups(db, query, operator_id)
+    query = _apply_visible_groups(db, query, viewer)
     if category_id not in (None, ""):
         cid_value = str(category_id)
         if cid_value.isdigit():
@@ -1239,7 +1246,7 @@ def stats(db: Session, *, account_id: int | None = None,
     #
     # 不只对学员生效 —— `visible_group_ids` 自己会判断角色，
     # 老板/管理员拿到 None（不过滤），所以这里直接套用即可。
-    base = _apply_visible_groups(db, base, operator_id)
+    base = _apply_visible_groups(db, base, operator_id=operator_id)
     # 对学员来说 account_id 只是当前发布账号的权限校验；共享成品的
     # 数量、容量和可认领目录不应因来源账号不同而被切掉。
     if account_id is not None and not member_view:
@@ -3476,7 +3483,7 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         props = [p for p in (payload.get("skuPropertyList") or [])
                  if isinstance(p, dict)]
         logger.info("颜色值无中文，跳过颜色清洗 detailId=%s", detail_id)
-        _size_cleaned = _clean_size_values(payload)
+        _size_cleaned = _normalize_size_values(payload)
         if _size_cleaned:
             logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
         # === 自愈：把这次判断回写成标记（2026-11-27）===
@@ -3497,7 +3504,7 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
             site=str(info.get("site") or account.site or "")):
         props = _clean_color_props(payload)
         # 尺码值也要清：供应商在码数后面写销售建议，翻译后超 50 字符被妙手拒收。
-        _size_cleaned = _clean_size_values(payload)
+        _size_cleaned = _normalize_size_values(payload)
         if _size_cleaned:
             logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
     else:
@@ -4424,6 +4431,18 @@ _COLOR_DIM_NAMES = ("颜色", "色彩", "color", "colour", "warna")
 # （2026-11-12 实测：3527583908 颜色 5 个 + 规格 4 个 → 整件失败）。
 _SIZE_DIM_NAMES = ("尺码", "尺寸", "规格", "size", "saiz", "ukuran", "spesifikasi")
 _COLOR_DIM_IDS = {"100000"}
+
+# 草稿保存遇到上游抖动时的重试（2026-12-01）。
+#
+# `下游服务响应超时`（妙手网关 HTTP 200 + result=fail）是瞬时抖动。
+# MiaoshouClient 内部已退避重试约 46 秒，仍失败说明抖动更久；
+# 而图片已经翻译并付过费，整件判失败等于让运营重跑一遍、重付一次。
+#
+# 这里是「写回处理结果」的唯一出口（文字流程 + 图片流程都走），
+# 所以补在这里能一次覆盖两条链路。
+# 3 次 × 线性退避（15s / 30s / 30s）≈ 最多多等 75 秒。
+DRAFT_SAVE_GATEWAY_RETRIES = 3
+DRAFT_SAVE_GATEWAY_BACKOFF = 15.0
 _SIZE_DIM_IDS = {"100007"}
 
 
@@ -4682,19 +4701,95 @@ def _strip_null_sku_fields(payload: dict[str, Any]) -> int:
     return removed
 
 
-def _clean_size_values(payload: dict[str, Any]) -> int:
-    """把尺码维度里「M（34-36）运动鞋建议拍大一码」这类值截成 M（34-36）。
+def _extract_size_label(raw: Any) -> str | None:
+    """从一段供应商原文里提取「尺码本体」，提不出返回 None。
 
-    供应商在尺码值里塞销售建议，翻译成马来语后必然超过妙手 50 字符硬限：
-      「Kasut sukan M(34-36) disarankan untuk memilih saiz satu nombor
-        lebih besar.」长度超过50个字符
-    （2026-11-12 实测：3527583908 整件失败）。
+    只认真正有意义的码数形态，按优先级：
 
-    只保留「码数本体」：括号里的尺码区间、字母码、纯数字。
-    返回改动的条数。
+        字母码 + 区间   M（34-36）→ "M(34-36)"
+        字母码          XL / 2XL / FREE → "XL" / "2XL" / "FREE"
+        数字区间        36-37 → "36-37"
+        数字 + 码/号    36码 → "36"
+        开头数字        40 → "40"
+
+    ## 为什么必须「提不出就返回 None」而不是「切一段凑合」
+
+    老实现 `_clean_size_values` 的兜底是：
+
+        cleaned = re.split(r"[\\s\\u4e00-\\u9fff]", raw, maxsplit=1)[0].strip()
+
+    对纯中文散文（「（添加其他语言，选大一码）」）第一个字符就是中文，
+    切出来是空串，于是 `if cleaned` 不成立 → **原样放行**。放行之后
+    翻译成马来语变成
+    「Tambahkan bahasa lain, ambil satu saiz lebih besar」，
+    44 个字符，加上前后缀超 50，妙手直接拒：
+
+        规格[Saiz]、选项[Tambahkan bahasa lain, ambil satu saiz lebih
+        besar] 长度超过50个字符
+    （2026-12-01 实测：3574266259 就是这么挂的）
+
+    宁可返回 None 让上层生成占位值，也不能把散文放过去。
     """
     import re as _re
 
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    # 1. 字母码，可带括号区间：M（34-36） / 2XL(43-45) / XL
+    m = _re.match(
+        r"^\s*((?:X{0,3}[SML])|(?:[2-5]XL)|FREE|F)\b\s*"
+        r"(?:[（(]\s*(\d{1,3}\s*[-–~]?\s*\d{0,3})\s*[）)])?",
+        text, _re.IGNORECASE)
+    if m:
+        code = m.group(1).upper()
+        span = _re.sub(r"\s+", "", m.group(2) or "")
+        if span and any(ch.isdigit() for ch in span):
+            return f"{code}({span})"
+        return code
+    # 2. 数字区间：36-37 / 34~36
+    m = _re.search(r"(\d{1,3})\s*[-–~]\s*(\d{1,3})", text)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    # 3. 数字 + 码/号：36码 / 40号（供应商最常见的写法）
+    m = _re.search(r"(\d{1,3})\s*[码號号]", text)
+    if m:
+        return m.group(1)
+    # 4. 开头裸数字：40 / 36
+    m = _re.match(r"^\s*(\d{1,3})(?!\d)", text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _normalize_size_values(payload: dict[str, Any]) -> int:
+    """把尺码维度的取值**重新生成**成结构化短 token（2026-12-01）。
+
+    ## 为什么改成「生成」而不是继续「清洗」
+
+    负责人：「这么多错误为什么，我已经修这个错误修了一个月了一直出现」。
+
+    根因是**颜色和尺码的待遇不一样**：
+
+      · 颜色走 `color_service.clean_color_strict` + `normalize_colors`，
+        是**重新生成**的（剥营销词→取颜色词→翻译成 Warna 词），
+        生成结果天然短，所以很少出事；
+      · 尺码走 `_clean_size_values`，是**尽量剥一剥**，剥不掉就原样放行。
+        供应商换个写法就漏一次，翻译放大长度后必然超 50 字符。
+
+    所以一个月里修不完：每加一条正则，供应商就换一种写法。
+
+    现在的口径是「尺码值必须是一个码数 token，否则生成占位值」：
+
+      1. 能提取出码数 → 用提取结果（M(34-36) / XL / 36-37 / 40）；
+      2. 提不出（纯散文、乱码、空）→ 用序号占位（"1"、"2"…），
+         纯 ASCII 数字不会被翻译放大，长度必然合规；
+      3. 同维度去重，避免妙手报「选项名称重复」。
+
+    改 attrValue **不影响 SKU 结构**：`skuMap` 的 key 是 attrValueId 拼的，
+    不是文案。所以换文案只影响展示。
+
+    返回改动的条数。
+    """
     changed = 0
     for prop in (payload.get("skuPropertyList") or []):
         if not isinstance(prop, dict):
@@ -4702,25 +4797,28 @@ def _clean_size_values(payload: dict[str, Any]) -> int:
         if _spec_kind(str(prop.get("attrName") or ""),
                       str(prop.get("attrId") or "")) != "size":
             continue
-        for av in (prop.get("attrValueList") or []):
-            if not isinstance(av, dict):
-                continue
+        values = [av for av in (prop.get("attrValueList") or [])
+                  if isinstance(av, dict)]
+        used: set[str] = set()
+        for index, av in enumerate(values):
             raw = str(av.get("attrValue") or "").strip()
-            if not raw:
-                continue
-            # 「M（34-36）运动鞋建议拍大一码」→「M（34-36）」
-            # 「L(37-39) 建议拍大一码」      →「L(37-39)」
-            # 「2XL（43-45）…」              →「2XL（43-45）」
-            m = _re.match(r"^([0-9A-Za-z]+)\s*[（(]\s*([0-9]+\s*[-–~]\s*[0-9]+)\s*[）)]",
-                          raw)
-            if m:
-                cleaned = "%s(%s)" % (m.group(1), m.group(2).replace(" ", ""))  # noqa: UP031
-            else:
-                # 「40」「XL」「40-41」这种本来就干净的保留；
-                # 其余取第一个空白前 / 第一个中文前的片段
-                cleaned = _re.split(r"[\s\u4e00-\u9fff]", raw, maxsplit=1)[0].strip()
-            if cleaned and cleaned != raw and len(cleaned) <= 20:
-                av["attrValue"] = cleaned
+            label = _extract_size_label(raw)
+            if label is None:
+                # 提取不出码数：用序号占位。纯数字，不会被翻译放大。
+                label = str(index + 1)
+            # 去重：同维度重名妙手报「选项名称重复」。
+            # 撞名时**不要**用 "36-2" 这种拼法 —— 会被读成尺码区间。
+            # 改用序号（纯数字、短、明确），撞两次就继续往后借。
+            candidate = label
+            if candidate in used:
+                n = index + 1
+                candidate = str(n)
+                while candidate in used:
+                    n += 1
+                    candidate = str(n)
+            used.add(candidate)
+            if candidate != raw:
+                av["attrValue"] = candidate
                 changed += 1
     return changed
 
@@ -4758,7 +4856,7 @@ def _colors_need_chinese_cleaning(payload: Mapping[str, Any]) -> bool:
         if not isinstance(prop, Mapping):
             continue
         # **只认颜色维度**。尺码值里也常有中文（「36码建议拍大一码」），
-        # 那不归颜色清洗管 —— 用 _clean_size_values 单独处理。
+        # 那不归颜色清洗管 —— 用 _normalize_size_values 单独处理。
         # 混进来会让「颜色是马来语、尺码带中文」的商品被误触发颜色清洗，
         # 又把颜色洗坏一次。
         if not _is_color_property(prop):
@@ -4832,6 +4930,31 @@ def _shop_name(db: Session, account: Account, shop_id: Any) -> str:
     return row.name if row else ""
 
 
+def _refresh_draft_oss_md5(client: Any, detail_id: str, shop_id: str) -> str:
+    """重读草稿拿最新 ossMd5；拿不到返回空串（调用方沿用旧的）。
+
+    草稿保存被上游抖动打断后，妙手那边的 ossMd5 可能已经变了
+    （上一次请求其实落地了）。用旧 md5 重试必然报「版本变动」，
+    所以重试前先刷一次。
+    """
+    import services.carrier_service as _cs  # noqa: PLC0415
+
+    for reader, args in ((getattr(client, "shop_detail", None), (detail_id, shop_id)),
+                         (getattr(client, "site_detail", None), (detail_id, "MY"))):
+        if reader is None:
+            continue
+        try:
+            snapshot = reader(*args)
+        except Exception:  # noqa: BLE001 - 读不到就走下一个/放弃
+            continue
+        block = snapshot.get("data") or {}
+        md5 = block.get("ossMd5") or (block.get("shopCollectItemInfo") or {}).get("ossMd5")
+        if md5:
+            return str(md5)
+    logger.info("刷新 ossMd5 失败 detailId=%s，沿用旧值重试", detail_id)
+    return ""
+
+
 def _save_processed_draft(client: MiaoshouClient, *, detail_id: str, shop_id: str,
                          oss_md5: str, payload: Mapping[str, Any],
                          original: Mapping[str, Any],
@@ -4902,6 +5025,26 @@ def _save_processed_draft(client: MiaoshouClient, *, detail_id: str, shop_id: st
 
         cost_floor_retries = 0
         price_adjustments: list[dict[str, Any]] = []
+        # 网关抖动重试（2026-12-01）。
+        #
+        # 负责人：「这么多错误为什么，我已经修这个错误修了一个月了一直出现」。
+        # 截图里 20 件有 3 件失败，其中两件的原文是
+        #   图片翻译失败：妙手接口失败：下游服务响应超时
+        # 翻译本身是成功的，挂在最后这一步草稿保存上。
+        #
+        # `下游服务响应超时` 是妙手网关的瞬时抖动（HTTP 200 + result=fail）。
+        # MiaoshouClient 内部已经退避重试过约 46 秒，撑不住的说明抖动更久；
+        # 而图片已经翻译并付过费了，整件判失败等于让运营重跑一遍、重付一次。
+        #
+        # 这里是**所有「写回处理结果」的唯一出口**（文字流程和图片流程都走它），
+        # 所以在这里补一次耐心重试，两条链路一起受益。
+        #
+        # 安全性：`save_shop` 是带 ossMd5 的乐观锁替换。
+        #   · 上一次其实写成功了 → ossMd5 变了 → 重试报版本冲突
+        #     → 重读新 md5 再提交同一份 payload，结果等价（幂等）；
+        #   · 上一次没落地 → 直接重试成功。
+        # 两种都安全，不会写出两份草稿。
+        gateway_retries = 0
         while True:
             try:
                 client.save_shop(detail_id, shop_id, oss_md5, upstream_payload)
@@ -4911,13 +5054,32 @@ def _save_processed_draft(client: MiaoshouClient, *, detail_id: str, shop_id: st
                 if cost_floor_retries < carrier_service.MAX_COST_FLOOR_RETRIES:
                     adjustment = carrier_service._raise_price_to_reported_floor(
                         upstream_payload, exc)
-                if adjustment is None:
-                    raise
-                cost_floor_retries += 1
-                price_adjustments.append(adjustment)
-                logger.info("成本下限抬价 detailId=%s %s -> %s（第%d轮）",
-                            detail_id, adjustment.get("oldPrice"),
-                            adjustment.get("newPrice"), cost_floor_retries)
+                if adjustment is not None:
+                    cost_floor_retries += 1
+                    price_adjustments.append(adjustment)
+                    logger.info("成本下限抬价 detailId=%s %s -> %s（第%d轮）",
+                                detail_id, adjustment.get("oldPrice"),
+                                adjustment.get("newPrice"), cost_floor_retries)
+                    continue
+                # 上游抖动（网关/超时/连接断）：换一个新鲜 ossMd5 再试。
+                text = str(exc)
+                version_conflict = ("变动" in text or "重新打开" in text
+                                    or "ossmd5" in text.lower())
+                retryable = (carrier_service._is_retryable_copy_error(exc)
+                             or version_conflict)
+                if retryable and gateway_retries < DRAFT_SAVE_GATEWAY_RETRIES:
+                    gateway_retries += 1
+                    pause = min(DRAFT_SAVE_GATEWAY_BACKOFF * gateway_retries, 30.0)
+                    logger.info(
+                        "草稿保存遇到上游抖动，%0.1f 秒后重试 detailId=%s（第%d/%d 轮）：%s",
+                        pause, detail_id, gateway_retries,
+                        DRAFT_SAVE_GATEWAY_RETRIES, text[:120])
+                    time.sleep(pause)
+                    fresh_md5 = _refresh_draft_oss_md5(client, detail_id, shop_id)
+                    if fresh_md5:
+                        oss_md5 = fresh_md5
+                    continue
+                raise
 
         # === 文字处理完成，立刻打标记（2026-11-27）===
         #
