@@ -1363,13 +1363,27 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
     }
     invalid = [product.id for product in products
                if not product.automation_result or product.id not in verified_items]
-    if invalid:
-        # 文案对准真实原因（2026-11-28 放宽校验后）：不再是「没有批次记录」，
-        # 而是「这件商品自己还没处理完」。
+    # 未处理完的商品**跳过**，不再整批拒绝（2026-12-01）。
+    #
+    # 负责人：「为什么加入一直失败」，选 13 件确认加入反复失败。
+    #
+    # 原来是全有或全无：13 件里只要有 1 件图片还没跑完或草稿未核验，
+    # 整批抛 400「部分商品还没处理完成…不能加入成品仓库」。
+    # 用户根本不知道该去掉哪一件 —— 只能一件件试，反复失败。
+    #
+    # 现在：能入的先入，跳过未完成的，并把跳过的 id 与原因返回给前端。
+    # 这也符合负责人一贯口径（能上的先上，别让一件坏数据卡住整批）。
+    skipped = [str(pid) for pid in invalid]
+    if skipped:
+        logger.info("加入成品仓库跳过未处理完成的 %d 件：%s",
+                    len(skipped), skipped[:10])
+        products = [p for p in products if p.id not in set(invalid)]
+        product_ids = [p.id for p in products]
+    if not products:
         raise errors.validation(
-            "部分商品还没处理完成（草稿未通过核验或图片还没跑完），不能加入成品仓库",
-            field="ids",
-                                value=[str(value) for value in invalid])
+            "选中的商品都还没处理完成（草稿未通过核验或图片还没跑完），"
+            "等处理完再加入成品仓库",
+            field="ids", value=skipped)
     available = stats(db)["remaining"]
     if len(products) > available:
         raise errors.AppError("WAREHOUSE_FULL", "成品仓库容量不足",
@@ -1404,6 +1418,29 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
     # 只有这张调用（用户确认加入仓库）才 promote。删除自动化结果时
     # 图还留在临时区，会被正常清理，不会污染永久区。
     promote_moved = 0
+    # 需要「把新图片地址写回妙手」的商品，攒起来交给后台线程（2026-12-01）。
+    #
+    # ## 为什么不在请求里串行做
+    #
+    # 负责人：「为什么加入一直失败」，截图是选 13 件确认加入。
+    #
+    # 实测日志：每件 70~75 秒
+    #
+    #     17:16:00 加入成品仓库搬运图片 id=888 moved=29
+    #     17:17:15 加入成品仓库搬运图片 id=886 moved=46   ← 75 秒
+    #     17:18:27 加入成品仓库搬运图片 id=885 moved=42   ← 72 秒
+    #
+    # 13 件 = 16 分钟。慢的不是搬运（本地文件移动，毫秒级），是紧接着的
+    # `_push_payload_to_miaoshou` —— 它要走「读草稿 → save_shop → 读回核验」，
+    # 每件 70 多秒。整个过程卡在一个 HTTP 请求里，前端早就超时了，
+    # 用户看到的就是「一直失败」，但服务端其实还在慢慢跑。
+    #
+    # 入库本身（写库 + 搬文件）早就完成了，写回妙手只是收尾：把 products
+    # 永久区的地址同步给妙手，避免它继续指着已经被 unlink 的 auto-temp。
+    # 这件事晚几十秒、甚至失败重试，都不影响「商品已经进仓库」。
+    #
+    # 所以：先入库、立刻返回，写回交给后台线程逐件做（与图片翻译同一套做法）。
+    pending_push: list[tuple[int, dict[str, Any]]] = []
     for product in products:
         try:
             # 必须 deepcopy：`dict(...)` 是浅拷贝，嵌套的 skuPropertyList /
@@ -1438,13 +1475,55 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
                 #
                 # 负责人：「你让他拿到不就行了」—— 对，不是拦入库，
                 # 是把正确地址交给他。所以这里搬到哪就同步到哪。
-                _push_payload_to_miaoshou(db, product, payload)
+                #
+                # 2026-12-01：**不在这里同步等**，攒起来交给后台线程。
+                # 每件要 70 多秒（读草稿 + save_shop + 读回核验），
+                # 13 件就是 16 分钟，早就超过前端超时。
+                pending_push.append((product.id, payload))
         except Exception as exc:  # noqa: BLE001 - 搬运失败不阻断入库
             logger.warning("加入成品仓库搬运图片失败 id=%s：%s",
                            getattr(product, "id", "?"), exc)
+    if pending_push:
+        _push_payloads_in_background(pending_push)
     return {"added": len(products), "ids": [str(product.id) for product in products],
             "groupId": group.id if group is not None else None,
-            "promoted": promote_moved}
+            "promoted": promote_moved,
+            "skipped": skipped,
+            "pushPending": len(pending_push)}
+
+
+def _push_payloads_in_background(items: list[tuple[int, dict[str, Any]]]) -> None:
+    """后台把入库后的图片新地址逐件写回妙手（2026-12-01）。
+
+    和图片翻译同一套做法：daemon 线程 + 独立 Session，失败只记日志。
+
+    为什么不阻塞请求：见 `admit_automation_results` 里的说明 ——
+    每件 70 多秒，13 件 16 分钟，前端必然超时，而入库本身早就完成了。
+    """
+    import threading
+
+    def worker() -> None:
+        from db.session import SessionLocal
+        from models.product import Product as _Product
+
+        db = SessionLocal()
+        try:
+            for product_id, payload in items:
+                try:
+                    product = db.get(_Product, product_id)
+                    if product is None:
+                        continue
+                    _push_payload_to_miaoshou(db, product, payload)
+                except Exception as exc:  # noqa: BLE001 - 单件失败不影响其余
+                    logger.warning("后台写回图片地址失败 id=%s：%s", product_id, exc)
+                finally:
+                    db.rollback()
+        finally:
+            db.close()
+
+    threading.Thread(target=worker, name="warehouse-image-push",
+                     daemon=True).start()
+    logger.info("入库后写回妙手已转后台处理，共 %d 件", len(items))
 
 
 # --- 详情 -----------------------------------------------------------------

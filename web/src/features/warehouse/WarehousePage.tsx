@@ -1081,7 +1081,20 @@ export function WarehousePage() {
                       setAutomationSelected([]);
                       setImportDialogOpen(false);
                       setImportGroupId("");
-                      toast.success(`已加入成品仓库 ${formatCount(result.added)} 件`);
+                      // 2026-12-01：未处理完的商品现在会被跳过，不再整批失败。
+                      // 必须明确告诉用户跳过了几件，否则他以为全进去了。
+                      const skipped = result.skipped?.length ?? 0;
+                      if (skipped > 0) {
+                        toast.warning(
+                          `已加入 ${formatCount(result.added)} 件，${skipped} 件还没处理完已跳过`,
+                          {
+                            description:
+                              "跳过的商品等图片跑完、草稿核验通过后再加入即可。",
+                          },
+                        );
+                      } else {
+                        toast.success(`已加入成品仓库 ${formatCount(result.added)} 件`);
+                      }
                     },
                     onError: (error) =>
                       toast.error("加入成品仓库失败", { description: apiErrorMessage(error) }),

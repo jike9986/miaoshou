@@ -608,6 +608,15 @@ export type AutomationResultsResponse = Page<Product>;
 export interface AutomationResultsImportResponse {
   added: number;
   ids: string[];
+  /**
+   * 未处理完（草稿未核验 / 图片没跑完）被跳过的商品 id（2026-12-01）。
+   *
+   * 以前这种情况会让整批 400 失败，用户不知道该去掉哪一件，
+   * 只能一件件试。现在能入的先入，这里返回被跳过的，前端提示数量。
+   */
+  skipped?: string[];
+  /** 入库后需要写回妙手图片地址的件数（已转后台，不再阻塞响应） */
+  pushPending?: number;
 }
 
 export type ProductSort = "savedDesc" | "savedAsc" | "priceAsc" | "priceDesc" | "titleAsc";
