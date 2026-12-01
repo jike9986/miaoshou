@@ -3506,6 +3506,9 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
                  if isinstance(p, dict)]
         logger.info("颜色值无中文，跳过颜色清洗 detailId=%s", detail_id)
         _size_cleaned = _normalize_size_values(payload)
+        _color_normalized = _normalize_color_values(payload)
+        if _color_normalized:
+            logger.info("颜色值归一 %d 条 detailId=%s", _color_normalized, detail_id)
         if _size_cleaned:
             logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
         # === 自愈：把这次判断回写成标记（2026-11-27）===
@@ -3527,6 +3530,9 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         props = _clean_color_props(payload)
         # 尺码值也要清：供应商在码数后面写销售建议，翻译后超 50 字符被妙手拒收。
         _size_cleaned = _normalize_size_values(payload)
+        _color_normalized = _normalize_color_values(payload)
+        if _color_normalized:
+            logger.info("颜色值归一 %d 条 detailId=%s", _color_normalized, detail_id)
         if _size_cleaned:
             logger.info("尺码值清洗 %d 条 detailId=%s", _size_cleaned, detail_id)
     else:
@@ -4781,6 +4787,105 @@ def _extract_size_label(raw: Any) -> str | None:
     if m:
         return m.group(1)
     return None
+
+
+def _first_color_word(text: str) -> str:
+    """从一段文案里取第一个可识别的颜色词；取不到返回空串。
+
+    马来语按**整词**匹配（`hitam` 不能命中 `kehitaman` 之类），
+    中文按子串（中文没有空格分隔）。英文同理按整词。
+    """
+    import re as _re
+
+    from services.color_service import COLOR_WORDS, MALAY_COLOR_WORDS
+
+    # 英文颜色词也要认：部分草稿在翻译前就是英文（Black / White / Navy…）。
+    english = (
+        "black", "white", "grey", "gray", "red", "pink", "blue", "green",
+        "yellow", "purple", "orange", "brown", "beige", "khaki", "navy",
+        "silver", "gold", "rose", "wine", "cream", "apricot", "camel",
+    )
+
+    lowered = text.lower()
+    best: tuple[int, str] = (-1, "")
+    # 马来语/英文颜色：整词匹配。长词优先（"biru tua" 先于 "biru"）
+    for word in sorted((*MALAY_COLOR_WORDS, *english), key=len, reverse=True):
+        m = _re.search(rf"\b{_re.escape(word.lower())}\b", lowered)
+        if m and (best[0] < 0 or m.start() < best[0]):
+            best = (m.start(), word)
+        if best[0] == 0:
+            break
+    if best[1]:
+        return best[1].strip().title()
+    # 中文颜色：子串匹配
+    for word in sorted(COLOR_WORDS, key=len, reverse=True):
+        pos = text.find(word)
+        if pos >= 0 and (best[0] < 0 or pos < best[0]):
+            best = (pos, word)
+    return best[1]
+
+
+def _normalize_color_values(payload: dict[str, Any]) -> int:
+    """把颜色维度的取值收敛成「可识别的颜色」或序号占位（2026-12-01）。
+
+    ## 现场
+
+    负责人截图：
+
+        规格[Warna]、选项[Kasut berpelepah tebal dengan tapak getah
+        [kasut tunggal]] 长度超过50个字符
+
+    供应商把**整句产品描述**填进了颜色字段。翻译成马来语后 60 多个字符，
+    妙手直接拒。这类值根本不是颜色，`clean_color_strict` 也认不出。
+
+    ## 为什么不能只靠中文清洗
+
+    `_colors_need_chinese_cleaning` 的判据是「颜色值里有没有汉字」——
+    值已经是马来语时整段跳过清洗（那个判据有充分理由：拿中文规则去洗
+    马来语会把 `Beras hitam` 洗成 `Redmi`）。所以脏的马来语颜色值
+    会一路带到妙手。
+
+    ## 现在的口径（与尺码同一套）
+
+    1. 值 ≤ 50 字符**并且**含可识别颜色词 → 原样保留（不动正常数据，
+       避免把 `Beras hitam` 这类有意义的值改坏）；
+    2. 否则能取出颜色词 → 用颜色词（`Kasut ... hitam` → `Hitam`）；
+    3. 取不出颜色词（纯描述）→ 用序号占位，纯 ASCII 不会被翻译放大。
+
+    改 attrValue 不影响 SKU 结构（skuMap key 用 attrValueId 拼）。
+    """
+    changed = 0
+    for prop in (payload.get("skuPropertyList") or []):
+        if not isinstance(prop, dict):
+            continue
+        if _spec_kind(str(prop.get("attrName") or ""),
+                      str(prop.get("attrId") or "")) != "color":
+            continue
+        values = [av for av in (prop.get("attrValueList") or [])
+                  if isinstance(av, dict)]
+        used: set[str] = set()
+        for index, av in enumerate(values):
+            raw = str(av.get("attrValue") or "").strip()
+            color = _first_color_word(raw)
+            if raw and len(raw) <= 50 and color:
+                # 合规且确实是颜色：原样保留
+                label = raw
+            elif color:
+                label = color
+            else:
+                label = str(index + 1)
+            candidate = label
+            if candidate in used:
+                n = index + 1
+                candidate = str(n)
+                while candidate in used:
+                    n += 1
+                    candidate = str(n)
+            used.add(candidate)
+            if candidate != raw:
+                av["attrValue"] = candidate
+                changed += 1
+    return changed
 
 
 def _normalize_size_values(payload: dict[str, Any]) -> int:

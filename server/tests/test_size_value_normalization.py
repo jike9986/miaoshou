@@ -143,3 +143,95 @@ class TestConstants:
     def test_gateway_retry_is_bounded(self):
         # 别设太大：每轮 15 秒，超过 5 轮会让一件商品卡太久
         assert 1 <= DRAFT_SAVE_GATEWAY_RETRIES <= 5
+
+
+# --- 颜色维度也要收敛（2026-12-01 现场）--------------------------------------
+# 负责人截图：
+#   规格[Warna]、选项[Kasut berpelepah tebal dengan tapak getah
+#   [kasut tunggal]] 长度超过50个字符
+# 供应商把整句产品描述填进了颜色字段，翻译后 60 多字符被妙手拒。
+
+from services.warehouse_service import (  # noqa: E402
+    _first_color_word,
+    _normalize_color_values,
+)
+
+
+class TestExtractColorWord:
+    @pytest.mark.parametrize("raw,expected", [
+        ("Hitam", "Hitam"),
+        ("Biru tua", "Biru Tua"),
+        ("Warna putih", "Putih"),
+        ("粉红色", "粉红"),
+        ("Red", "Red"),
+        ("Black", "Black"),
+    ])
+    def test_recognises_color(self, raw, expected):
+        assert _first_color_word(raw) == expected
+
+    @pytest.mark.parametrize("raw", [
+        "Kasut berpelepah tebal dengan tapak getah [kasut tunggal]",  # 现场那条
+        "厚底橡胶鞋底单鞋",
+        "",
+    ])
+    def test_description_returns_empty(self, raw):
+        assert _first_color_word(raw) == ""
+
+
+class TestNormalizeColorValues:
+    def _payload(self, values):
+        return {"skuPropertyList": [{
+            "attrName": "Warna", "attrId": "100000",
+            "attrValueList": [
+                {"attrValueId": str(i + 1), "attrValue": v}
+                for i, v in enumerate(values)
+            ],
+        }]}
+
+    def test_field_case_becomes_compliant(self):
+        """★ 现场那条必须变成合规值。"""
+        payload = self._payload([
+            "Kasut berpelepah tebal dengan tapak getah [kasut tunggal]",
+            "Hitam",
+        ])
+        changed = _normalize_color_values(payload)
+        assert changed == 1
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert values[0] == "1", "纯描述要用序号占位"
+        assert values[1] == "Hitam", "正常颜色不能动"
+        assert all(len(v) <= 50 for v in values)
+
+    def test_normal_colors_untouched(self):
+        """★ 别把已经是好数据的颜色改坏（Beras hitam 这类有意义的值）。"""
+        payload = self._payload(["Beras hitam", "Hitam", "Red"])
+        assert _normalize_color_values(payload) == 0
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert values == ["Beras hitam", "Hitam", "Red"]
+
+    def test_long_value_with_color_keeps_color_word(self):
+        payload = self._payload(["Kasut sukan lelaki musim sejuk warna hitam " * 2])
+        _normalize_color_values(payload)
+        value = payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"]
+        assert value == "Hitam"
+        assert len(value) <= 50
+
+    def test_labels_unique(self):
+        payload = self._payload(["描述一", "描述二", "描述三"])
+        _normalize_color_values(payload)
+        values = [av["attrValue"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert len(set(values)) == len(values)
+
+    def test_size_dimension_untouched(self):
+        payload = {"skuPropertyList": [{
+            "attrName": "Saiz", "attrId": "100007",
+            "attrValueList": [{"attrValueId": "1", "attrValue": "36码建议拍大一码"}],
+        }]}
+        assert _normalize_color_values(payload) == 0
+        assert payload["skuPropertyList"][0]["attrValueList"][0]["attrValue"] == "36码建议拍大一码"
+
+    def test_attr_value_ids_preserved(self):
+        payload = self._payload(["描述一", "描述二"])
+        before = [av["attrValueId"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        _normalize_color_values(payload)
+        after = [av["attrValueId"] for av in payload["skuPropertyList"][0]["attrValueList"]]
+        assert before == after
