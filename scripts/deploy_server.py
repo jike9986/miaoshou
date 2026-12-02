@@ -22,6 +22,9 @@ FILES = [
     ("services/carrier_service.py",         "services/carrier_service.py"),
     ("services/collect_box_service.py",     "services/collect_box_service.py"),
     ("services/image_service.py",           "services/image_service.py"),
+    # 派生展示字段（images / cover / detail_images）的唯一计算入口。
+    # 列表页改为直接从 payload 现算，不再信任缓存列（2026-12-01）。
+    ("services/product_fields.py",          "services/product_fields.py"),
     # OCR 子进程入口：python 当脚本拉起时 sys.path[0] 是 services/，
     # 曾经因此一直 "No module named 'services'"（2026-12-01 修）。
     # 这个文件不在清单里就会被守卫拦下来（正是它该做的事）。

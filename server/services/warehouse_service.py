@@ -107,7 +107,30 @@ def serialize(product: Product, *, account_name: str = "",
               publish_log: PublishLog | None = None,
               published_shop_ids: list[str] | None = None,
               has_successful_publish: bool = False) -> dict[str, Any]:
-    images = product.images if isinstance(product.images, list) else []
+    # 列表页图片**直接从 payload 现算**，不再读 `product.images` 这个缓存列
+    # （2026-12-01 根因修复）。
+    #
+    # 负责人：「为什么成品仓库图片点击进去商品详情图片不是有吗为什么看不到，
+    # 之后怎么避免」。
+    #
+    # 现场：255 件商品（罗蔓账号）
+    #     payload.imgUrls = 9 张   ← 详情页读这个，有图
+    #     product.images  = []     ← 列表页读这个，空的
+    #
+    # 图片在库里存了两份：payload 里的 `imgUrls` 是**真身**，
+    # `product.images` / `cover` 是按 payload 算出来的**派生缓存列**。
+    # 派生列靠各写入点手工同步，只要有一条路径改了 payload 忘了同步，
+    # 两边就永久不一致 —— 详情页有图、列表页空白，用户看到「明明有图却看不到」。
+    #
+    # 「以后怎么避免」的答案是：**不要让列表依赖缓存列**。
+    # 直接从 payload 算，多算一次 main_images 的开销可以忽略（纯内存过滤），
+    # 却彻底消除了"忘记同步"这类 bug。派生列仍然保留（DB 查询、排序要用），
+    # 但展示路径不再信任它。
+    from services import product_fields
+
+    derived = product_fields.derived_values(product.payload)
+    images = derived["images"] or (
+        product.images if isinstance(product.images, list) else [])
     quality_review_status, quality_review_reasons = _quality_review_summary(product)
     is_claimed = (bool(account_claim) if account_claim is not None else
                   (bool(claim) if operator_id is not None else bool(product.claimed)))
@@ -126,13 +149,14 @@ def serialize(product: Product, *, account_name: str = "",
         "language": product.language or "",
         "site": product.site or "",
         "images": images,
-        "image": images[0] if images else (product.cover or ""),
+        "image": images[0] if images else (derived["cover"] or product.cover or ""),
         # 列表页专用缩略图（200px）。取不到就空串，前端回退到原图。
         # 一张卡片只显示 200×200，加载 654 KB 原图纯属浪费带宽
         # （一页 20 件 = 13 MB，走的是服务器出口）。
         "imageThumb": _thumb_url_of(images[0]) if images else "",
         "imageCount": len(images),
-        "detailImageCount": len(product.detail_images or []),
+        # 详情图同样现算，理由同 images（不再信任缓存列）
+        "detailImageCount": len(derived["detail_images"] or []),
         "skuCount": int(product.sku_count or 0),
         # 包裹重量（kg）：卡片右下角要显示，不用为这一项再拉详情
         "weight": _payload_weight(product),

@@ -163,23 +163,43 @@
     color: rgb(var(--text-primary));
   }
 
-  /* 滚动条：12px 轨道，8px 滑块，悬停加深 */
+  /* 滚动条：14px 轨道，8px 滑块，悬停加深。
+   *
+   * ## 为什么必须写 `scrollbar-width: auto`（2026-12-02）
+   *
+   * 负责人：「这个右边的滑动的点不到」。
+   *
+   * 原来这里写的是 `scrollbar-width: thin`。问题在于 **Chromium 121+ 支持
+   * 这个标准属性后，只要它被设成 thin，就会直接接管滚动条外观，
+   * 把下面整套 `::-webkit-scrollbar` 规则全部忽略**。
+   *
+   * 结果：设计里写的是 12px 轨道 + 8px 滑块，实际渲染成系统最细的
+   * 那档（约 6px，滑块更窄），鼠标根本瞄不准 —— 表现就是「点不到」。
+   *
+   * 所以这里显式写 `auto`：让 Chromium 回到 webkit 伪元素那套，
+   * 14px 轨道 + 8px 滑块的命中面积才真正生效。
+   * `scrollbar-color` 保留给 Firefox 系（不认 webkit 伪元素）。
+   */
   * {
-    scrollbar-width: thin;
+    scrollbar-width: auto;
     scrollbar-color: rgb(var(--border-strong)) transparent;
   }
   ::-webkit-scrollbar {
-    width: 12px;
-    height: 12px;
+    width: 14px;
+    height: 14px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
     background-color: rgb(var(--border-strong));
+    /* 左右各留 3px 透明边 → 可见/可点区域 8px，比 6px 明显好抓 */
     border: 3px solid transparent;
     background-clip: content-box;
     border-radius: 9999px;
+    /* 太短的滑块（长列表里一屏几百条时会出现）几乎没法按住拖，
+       给一个最小高度，保证至少能点中并拖动 */
+    min-height: 40px;
   }
   ::-webkit-scrollbar-thumb:hover {
     background-color: rgb(var(--text-disabled));

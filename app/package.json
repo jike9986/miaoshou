@@ -1,6 +1,6 @@
 {
   "name": "app",
-  "version": "0.1.71",
+  "version": "0.1.73",
   "private": true,
   "main": "dist/main.js",
   "scripts": {
