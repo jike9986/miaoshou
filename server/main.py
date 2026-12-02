@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import socket
 import sys
 import time
@@ -175,10 +176,25 @@ async def _image_reconcile_loop(stop: asyncio.Event) -> None:
 
 
 def _cleanup_temp_once() -> dict:
-    """跑一轮临时图床清理（给 to_thread 用，自己管事务）。"""
+    """跑一轮临时图床清理（给 to_thread 用，自己管事务）。
+
+    ## 2026-12-01：默认只报告，不删除
+    #
+    # 上一轮清理删了 413 张（80 MB），全是**在售商品正在用的图** ——
+    # 妙手发布随即大面积报「获取图片失败」，几百件商品主图 404。
+    #
+    # 根因是引用清单漏扫字段（`colorMap` 没扫，已改为整份 payload 递归扫）。
+    # 但「引用清单漏一个字段就删掉生产图」这个风险本身太大 ——
+    # 磁盘 8 GB 机器上临时区才 2.3 GB，省这点空间不值得冒挂图的风险。
+    #
+    # 所以：默认 `dry_run`，只在日志里报告「本可删除多少张」，
+    # 需要真删时显式传 `AOHUANG_IMAGE_CLEANUP_APPLY=1` 再开。
+    # 真删之前请先用 dryRun 的日志核对数量是否合理。
+    """
     from db.session import session_scope
     from services import image_upload
 
+    apply = os.environ.get("AOHUANG_IMAGE_CLEANUP_APPLY", "").strip() == "1"
     with session_scope() as db:
         # 先取「数据库里还在引用的临时图」，清理时跳过它们。
         # 只按时间删是不够的：入库搬运失败的商品仍指向临时区，
@@ -186,7 +202,8 @@ def _cleanup_temp_once() -> dict:
         referenced = image_upload.referenced_temp_names(db)
         return image_upload.cleanup_auto_temp(
             days=image_upload.AUTO_TEMP_RETENTION_DAYS,
-            referenced=referenced)
+            referenced=referenced,
+            dry_run=not apply)
 
 
 async def _image_cleanup_loop(stop: asyncio.Event) -> None:

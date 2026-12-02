@@ -378,19 +378,54 @@ def referenced_temp_names(db: Any) -> set[str]:
 
     清理前必须拿到这份清单：入库时把图搬到成品区**失败**的商品仍指向
     临时区地址（搬运失败不阻断入库），只按时间删会把在售商品的图删掉。
+
+    ## 2026-12-01 事故：漏了 colorMap，删掉 413 张在用的图
+    #
+    # 负责人：「这些图片是不是丢失了，为什么上传妙手发布都没有报错了」
+    # —— 妙手发布报「获取图片失败」，几百件商品的主图全是 404。
+    #
+    # 根因：这个函数原来只扫 4 个字段（imgUrls / notes / skuPropertyList /
+    # sizeChart），**完全没扫 `colorMap`**。而 `colorMap` 里存着每个颜色的
+    # 主图和图集（`colorMap.<颜色>.imgUrls` / `.imgUrl`），是真实在用的引用。
+    #
+    # 于是那些图既没被「引用保护」拦下，又过了 14 天保留期 ——
+    # 20:09:53 那轮清理直接删了 413 张（80 MB），全是在售商品的图。
+    #
+    # 教训：**白名单式扫字段必然漏**。改为整份 payload 递归扫描：
+    # 任何字符串里出现临时区地址就记为引用，宁可多留（清理只是省磁盘），
+    # 不可错删（删了就是商品挂图、发布失败、要重爬重翻）。
     """
     from models.product import Product
-    from services import pre_save_check
 
     auto_dir, auto_base, _l, _b = _zone_paths("auto")
     names: set[str] = set()
+    base = auto_base.rstrip("/") + "/"
 
-    def _collect(url: Any) -> None:
-        text = str(url or "").strip()
-        if text.startswith(auto_base):
-            name = text[len(auto_base):]
-            if name and "/" not in name:
+    def _collect(value: Any) -> None:
+        text = str(value or "").strip()
+        if not text or base not in text:
+            return
+        # 一个字符串里可能拼了多个地址（notes 是富文本），全部提取
+        for chunk in text.split(base)[1:]:
+            name = chunk.split("?")[0].split('"')[0].split("'")[0]
+            name = name.split()[0] if name.split() else ""
+            if name and "/" not in name and "." in name:
                 names.add(name)
+
+    def _walk(node: Any, depth: int = 0) -> None:
+        # 递归整份 payload：字典键、数组元素、字符串都扫。
+        # depth 上限防异常深的脏数据把递归打爆。
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                _collect(key)
+                _walk(value, depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                _walk(value, depth + 1)
+        elif isinstance(node, str):
+            _collect(node)
 
     try:
         rows = db.query(Product).all()
@@ -398,16 +433,13 @@ def referenced_temp_names(db: Any) -> set[str]:
         return names
     for row in rows:
         payload = row.payload if isinstance(row.payload, dict) else {}
-        for url in payload.get("imgUrls") or []:
-            _collect(url)
-        for url in pre_save_check.extract_detail_image_urls(payload.get("notes")):
-            _collect(url)
-        for prop in payload.get("skuPropertyList") or []:
-            if isinstance(prop, dict):
-                for value in prop.get("attrValueList") or []:
-                    if isinstance(value, dict):
-                        _collect(value.get("imgUrl") or value.get("imageUrl"))
-        _collect(payload.get("sizeChart"))
+        _walk(payload)
+        # 商品行上的独立字段也可能指着临时区（封面、图片列表）
+        _collect(getattr(row, "cover", None))
+        images = getattr(row, "images", None)
+        if isinstance(images, list):
+            for url in images:
+                _collect(url)
     return names
 
 
