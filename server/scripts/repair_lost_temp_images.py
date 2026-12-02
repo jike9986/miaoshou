@@ -52,7 +52,10 @@ from services.warehouse_service import revision_guard  # noqa: E402
 
 AUTO_SEGMENT = "/auto-temp/"
 PRODUCT_SEGMENT = "/products/"
-NAME_RE = re.compile(r"auto-temp/(store-[A-Za-z0-9]+\.[A-Za-z0-9]+)")
+# 临时区的文件名有两种：`store-<md5>.jpg`（旧的上传命名）和
+# `<sha256>.jpg/png`（现在的哈希命名）。只匹配 store-* 会漏掉后者 ——
+# 实测 pid=827 的 3 张图在成品区明明存在，却因为不匹配而没被修。
+NAME_RE = re.compile(r"auto-temp/([A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9]+)")
 
 
 def _product_zone_dir() -> Path | None:
@@ -107,7 +110,13 @@ def main() -> int:
             if not apply:
                 continue
             revision_guard(db, product, None, action="修复图片地址")
-            new_text = text.replace(AUTO_SEGMENT, PRODUCT_SEGMENT)
+            # **逐个文件替换**：只把「成品区确实有同名文件」的地址改过去。
+            # 整段 replace 会把缺失文件也指向不存在的 products/ 地址，
+            # 那样连原来的临时区地址都没了，反而更难排查。
+            new_text = text
+            for name in recoverable:
+                new_text = new_text.replace(f"{AUTO_SEGMENT}{name}",
+                                            f"{PRODUCT_SEGMENT}{name}")
             product.payload = json.loads(new_text)
             main_urls = product.payload.get("imgUrls")
             if isinstance(main_urls, list) and main_urls:

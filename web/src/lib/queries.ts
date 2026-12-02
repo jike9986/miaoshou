@@ -395,17 +395,35 @@ export function useRenameAccount(): UseMutationResult<
   });
 }
 
-/** 删除已保存的妙手连接（DELETE /auth/accounts/{id}）。
+/** 删除已保存的妙手连接。
  *
- * 不可逆：账号的 AppKey 只能由账号主人重新生成一次。
- * 删除前必须二次确认。 */
+ * ## 学员也能删（2026-12-01）
+ *
+ * 负责人：「学员能不能删除连接妙手这里的啊为什么还是显示无权限」。
+ *
+ * 原来只有 `DELETE /auth/accounts/{id}`，它挂的是 `AdminDep`，而且
+ * `delete_account` 删的是**全局账号行**（所有人共用的那条连接）——
+ * 学员点删除必然 403，那句「无权限」就是从这里来的。
+ *
+ * 学员要的其实不是「销掉整个账号」，而是「我这边不再看到它」。后端为此
+ * 加了 `DELETE /auth/accounts/{id}/binding`：只删当前操作员自己的那行
+ * 绑定（`AccountBinding`），不动全局账号，也不影响别人。
+ *
+ * 所以这里按角色分流：
+ *   · 管理员 → 删全局账号（原有行为，管理员确实要能彻底清掉）
+ *   · 学员/老师 → 只解绑自己
+ *
+ * `isAdmin` 由调用方传入（页面上已有 operator 信息），避免在这里再查一次。
+ */
 export function useDeleteAccount(): UseMutationResult<
-  unknown, Error, string
+  unknown, Error, { accountId: string; isAdmin?: boolean }
 > {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: string) =>
-      api.del(`/auth/accounts/${encodeURIComponent(accountId)}`),
+    mutationFn: ({ accountId, isAdmin }: { accountId: string; isAdmin?: boolean }) =>
+      isAdmin
+        ? api.del(`/auth/accounts/${encodeURIComponent(accountId)}`)
+        : api.del(`/auth/accounts/${encodeURIComponent(accountId)}/binding`),
     onSuccess: () => {
       for (const queryKey of [
         queryKeys.auth.all, queryKeys.shops.all, queryKeys.warehouse.all,

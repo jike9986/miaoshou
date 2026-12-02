@@ -554,14 +554,19 @@ export function UnlockPage() {
           loading={deleteAccount.isPending}
           onConfirm={() => {
             if (!pendingDelete) return;
-            deleteAccount.mutate(pendingDelete.id, {
-              onSuccess: () => {
-                toast.success(`已删除「${pendingDelete.name}」`);
-                setPendingDelete(null);
+            // 管理员删全局账号；学员/老师只解绑自己（2026-12-01）。
+            // 后端 `/binding` 接口就是为「学员点删除不能 403」加的。
+            deleteAccount.mutate(
+              { accountId: pendingDelete.id, isAdmin: role === "admin" },
+              {
+                onSuccess: () => {
+                  toast.success(`已删除「${pendingDelete.name}」`);
+                  setPendingDelete(null);
+                },
+                onError: (error) =>
+                  toast.error("删除失败", { description: apiErrorMessage(error) }),
               },
-              onError: (error) =>
-                toast.error("删除失败", { description: apiErrorMessage(error) }),
-            });
+            );
           }}
         >
           <p className="text-[13px] leading-5 text-fg-secondary">
