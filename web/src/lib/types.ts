@@ -1436,6 +1436,18 @@ export interface SystemVersion {
   url?: string;
   sha256?: string;
   sizeBytes?: number;
+  /**
+   * 增量包清单（2026-12-04）：只含 app.asar + web，约 0.3MB。
+   *
+   * 存在且 `runtime` 与本机 Electron 版本一致时，客户端只下这一小包，
+   * 不再重下 71MB 整包。判定在主进程（`planUpdate`），渲染层只负责透传。
+   */
+  payload?: {
+    url?: string;
+    sha256?: string;
+    sizeBytes?: number;
+    runtime?: string;
+  } | null;
   notes?: string;
   publishedAt?: string;
   channel?: string;

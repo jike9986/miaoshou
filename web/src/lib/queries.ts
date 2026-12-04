@@ -1404,6 +1404,16 @@ export interface VersionPayload {
   url?: string | null;
   sha256?: string | null;
   sizeBytes?: number | null;
+  /**
+   * 增量包清单（2026-12-04）：只含 app.asar + web，约 0.3MB。
+   * `runtime` 与本机 Electron 版本一致时客户端走增量，不再下 71MB 整包。
+   */
+  payload?: {
+    url?: string | null;
+    sha256?: string | null;
+    sizeBytes?: number | null;
+    runtime?: string | null;
+  } | null;
   notes?: string;
   publishedAt?: string;
   /**

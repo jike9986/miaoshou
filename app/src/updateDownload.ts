@@ -68,11 +68,153 @@ export function validateUpdateUrl(value: string): string | null {
     if (!ALLOWED_HOSTS.includes(url.hostname.toLowerCase())) return null;
     if (url.username || url.password) return null;
     if (url.port && url.port !== "443") return null;
-    if (!url.pathname.toLowerCase().endsWith(".exe")) return null;
+    // 允许 .zip 是为了增量包（2026-12-04）：只含 app.asar + web，
+    // 约 0.3MB，比 71MB 整包快两个数量级。域名白名单与 https 限制不变 ——
+    // 放宽的只是扩展名，不能因为多了个后缀就把整条防护松掉。
+    const path = url.pathname.toLowerCase();
+    if (!path.endsWith(".exe") && !path.endsWith(".zip")) return null;
     return url.href;
   } catch {
     return null;
   }
+}
+
+/**
+ * 决定这次更新走「增量包」还是「整包安装器」（2026-12-04）。
+ *
+ * ## 为什么需要这个判断
+ *
+ * 安装包 71 MB，其中 99.8% 是 Electron 运行时，我们自己的代码
+ * （app.asar + web）压缩后只有约 0.3 MB。绝大多数版本只改了代码，
+ * 运行时一个字节没动 —— 那种情况完全没必要重下 71 MB。
+ *
+ * ## 边界（任何一条不满足都必须走整包）
+ *
+ * 1. 清单里要有 `payload`，且 url / sha256 / runtime 都在；
+ * 2. `payload.runtime`（Electron 版本）必须**完全等于**本机
+ *    `process.versions.electron` —— 运行时都换了还只替换 asar，
+ *    启动就会崩（native 模块与 V8 快照都跟着变）；
+ * 3. sha256 必须是 64 位十六进制 —— 没有校验值的包一律不下载。
+ *
+ * 返回值的 `mode` 决定客户端后续走哪条下载/安装路径。
+ */
+export function planUpdate(
+  manifest: {
+    version?: string;
+    url?: string;
+    sha256?: string;
+    sizeBytes?: number;
+    payload?: { url?: string; sha256?: string; sizeBytes?: number; runtime?: string };
+  },
+  currentRuntime: string,
+): {
+  mode: "payload" | "full";
+  url: string;
+  sha256: string;
+  sizeBytes: number;
+  version: string;
+  reason?: string;
+} | { error: string } {
+  const version = String(manifest?.version || "");
+  const payload = manifest?.payload;
+  const runtime = String(currentRuntime || "");
+  const full = {
+    mode: "full" as const,
+    url: String(manifest?.url || ""),
+    sha256: String(manifest?.sha256 || "").toLowerCase(),
+    sizeBytes: Number(manifest?.sizeBytes) || 0,
+    version,
+  };
+
+  if (payload && payload.url && payload.sha256) {
+    const payloadSha = String(payload.sha256).toLowerCase();
+    const sameRuntime = String(payload.runtime || "") === runtime;
+    if (!sameRuntime) {
+      return { ...full, reason: "运行时版本不一致，走整包" };
+    }
+    if (!/^[0-9a-f]{64}$/.test(payloadSha)) {
+      return { ...full, reason: "增量包缺少有效校验值，走整包" };
+    }
+    return {
+      mode: "payload",
+      url: String(payload.url),
+      sha256: payloadSha,
+      sizeBytes: Number(payload.sizeBytes) || 0,
+      version,
+    };
+  }
+  return full;
+}
+
+/**
+ * 增量包的覆盖安装脚本（PowerShell）。
+ *
+ * ## 为什么要用外部脚本做，而不是在 Electron 里直接解压
+ *
+ * Windows 上正在运行的 `app.asar` 被映射在进程地址空间里，**自己覆盖不了自己**。
+ * 所以必须等主进程退出后，由一个独立进程把新文件换上去再重启。
+ * 这跟整包安装器用的是同一套「先退出、再生效」的时序。
+ *
+ * ## 失败必须能回滚
+ *
+ * 换文件之前先把旧的 `app.asar` 与 `web` 改名备份；解压/复制任何一步失败，
+ * 立刻把备份改回来。否则用户会得到「软件打不开、也没法回退」的状态 ——
+ * 那比更新慢严重得多。
+ */
+export function payloadInstallPowerShellScript(options: {
+  zipPath: string;
+  resourcesDir: string;
+  restartPath: string;
+  logPath: string;
+}): string {
+  const { zipPath, resourcesDir, restartPath, logPath } = options;
+  const backupAsar = `${resourcesDir}\\app.asar.bak`;
+  const backupWeb = `${resourcesDir}\\web.bak`;
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$zip = ${psQuote(zipPath)}`,
+    `$res = ${psQuote(resourcesDir)}`,
+    `$exe = ${psQuote(restartPath)}`,
+    `$log = ${psQuote(logPath)}`,
+    "function Log($m) { Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] ' + $m) }",
+    "Log 'payload-update start'",
+    // 先落盘再等主进程退出（与整包装保持一致：冷启动 PowerShell 要几百毫秒）
+    "Start-Sleep -Milliseconds 900",
+    `$bakAsar = ${psQuote(backupAsar)}`,
+    `$bakWeb = ${psQuote(backupWeb)}`,
+    // 清掉上一轮可能残留的备份（正常流程结束时已删除）
+    "Remove-Item -LiteralPath $bakAsar -Recurse -Force -ErrorAction SilentlyContinue",
+    "Remove-Item -LiteralPath $bakWeb -Recurse -Force -ErrorAction SilentlyContinue",
+    "try {",
+    // 1) 备份当前版本
+    "  if (Test-Path -LiteralPath (Join-Path $res 'app.asar')) { Move-Item -LiteralPath (Join-Path $res 'app.asar') -Destination $bakAsar -Force }",
+    "  if (Test-Path -LiteralPath (Join-Path $res 'web')) { Move-Item -LiteralPath (Join-Path $res 'web') -Destination $bakWeb -Force }",
+    "  Log 'backup done'",
+    // 2) 解压增量包到 resources
+    "  Expand-Archive -LiteralPath $zip -DestinationPath $res -Force",
+    "  Log 'expand done'",
+    // 3) 校验关键文件确实在（解压"成功"但内容缺失是可能的）
+    "  if (-not (Test-Path -LiteralPath (Join-Path $res 'app.asar'))) { throw 'app.asar missing after expand' }",
+    "  if (-not (Test-Path -LiteralPath (Join-Path $res 'web'))) { throw 'web missing after expand' }",
+    "  Log 'verify done'",
+    "} catch {",
+    "  Log ('failed: ' + $_.Exception.Message)",
+    // 回滚：把备份改回去，保证旧版本还能启动
+    "  Remove-Item -LiteralPath (Join-Path $res 'app.asar') -Recurse -Force -ErrorAction SilentlyContinue",
+    "  Remove-Item -LiteralPath (Join-Path $res 'web') -Recurse -Force -ErrorAction SilentlyContinue",
+    "  if (Test-Path -LiteralPath $bakAsar) { Move-Item -LiteralPath $bakAsar -Destination (Join-Path $res 'app.asar') -Force }",
+    "  if (Test-Path -LiteralPath $bakWeb) { Move-Item -LiteralPath $bakWeb -Destination (Join-Path $res 'web') -Force }",
+    "  Log 'rollback done'",
+    "  exit 1",
+    "}",
+    // 4) 成功后清理：备份与增量包都不再需要
+    "Remove-Item -LiteralPath $bakAsar -Recurse -Force -ErrorAction SilentlyContinue",
+    "Remove-Item -LiteralPath $bakWeb -Recurse -Force -ErrorAction SilentlyContinue",
+    "Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue",
+    "Log 'payload-update done, restarting'",
+    "Start-Process -FilePath $exe -ArgumentList '--no-sandbox'",
+    "Log 'restarted'",
+  ].join("; ");
 }
 
 /**

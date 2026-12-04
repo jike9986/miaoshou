@@ -31,6 +31,13 @@ contextBridge.exposeInMainWorld("desktop", {
       sha256: string;
       sizeBytes?: number;
       notes?: string;
+      /** 增量包清单：主进程用 planUpdate 判断能否只下 0.3MB */
+      payload?: {
+        url?: string;
+        sha256?: string;
+        sizeBytes?: number;
+        runtime?: string;
+      } | null;
     }) => ipcRenderer.invoke("update:download", manifest),
     install: () => ipcRenderer.invoke("update:install"),
     discard: () => ipcRenderer.invoke("update:discard"),

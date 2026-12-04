@@ -20,6 +20,7 @@ import {
   quitAndInstall,
   type UpdateManifest,
 } from "./updateInstaller";
+import { planUpdate } from "./updateDownload";
 
 // 本机实测结论（决定性实验）：
 //   在 m.js 第一行写日志，然后无参数启动 electron —— 日志文件根本不生成。
@@ -378,7 +379,18 @@ ipcMain.handle("update:download", async (event, manifest: UpdateManifest) => {
   if (!manifest || typeof manifest !== "object") {
     return { ok: false, error: "缺少更新信息" };
   }
-  const result = await downloadInstaller(manifest, broadcastProgress);
+  // 增量包优先（2026-12-04）：调用方传来的是用户点下载时选的方案，
+  // 这里再按运行时版本兜底判一次 —— 渲染层拿到的 Electron 版本可能过期，
+  // 而运行时不一致时只换 asar 会直接启动崩溃。
+  const plan = planUpdate(manifest as never, process.versions.electron ?? "");
+  if ("error" in plan) return { ok: false, error: plan.error };
+  const result = await downloadInstaller({
+    ...manifest,
+    url: plan.url,
+    sha256: plan.sha256,
+    sizeBytes: plan.sizeBytes,
+    kind: plan.mode === "payload" ? "payload" : "installer",
+  }, broadcastProgress);
   // 下载成功就打上「退出时自动安装」的标记。
   //
   // 2026-11-23 补：`update:set-auto-apply` 这个 IPC 在前端**从来没被调用过**

@@ -28,6 +28,7 @@ import {
   ALLOWED_HOSTS,
   createProgressReporter,
   encodePowerShellCommand,
+  payloadInstallPowerShellScript,
   installPowerShellScript,
   installerArguments,
   DOWNLOAD_USER_AGENT,
@@ -45,6 +46,16 @@ export interface UpdateManifest {
   sha256: string;
   sizeBytes?: number;
   notes?: string;
+  /**
+   * 下载内容类型（2026-12-04）。
+   *
+   * `"payload"` = 增量包 zip，只含 app.asar + web（约 0.3MB）；
+   * 缺省 `"installer"` = 整包 NSIS 安装器（71MB）。
+   *
+   * 两者下载与校验流程完全一样，区别只在**落盘文件名**和**安装方式**：
+   * 增量包解压覆盖 resources，安装器整套重装。
+   */
+  kind?: "installer" | "payload";
 }
 
 export interface DownloadProgress {
@@ -251,14 +262,16 @@ async function downloadSingleStream(
 }
 
 /** 已下载但尚未安装的安装包路径（供启动时提示与退出时安装）。 */
-export async function pendingInstaller(): Promise<{ path: string; version: string } | null> {
+export async function pendingInstaller(): Promise<{ path: string; version: string; kind: "installer" | "payload" } | null> {
   try {
     const marker = path.join(updatesDir(), "pending.json");
     const raw = await fs.readFile(marker, "utf-8");
-    const data = JSON.parse(raw) as { path?: string; version?: string };
+    const data = JSON.parse(raw) as { path?: string; version?: string; kind?: string };
     if (!data.path || !data.version) return null;
     await fs.access(data.path);
-    return { path: data.path, version: data.version };
+    // 老版本写下的 pending.json 没有 kind，按整包处理（向后兼容）
+    const kind = data.kind === "payload" ? "payload" : "installer";
+    return { path: data.path, version: data.version, kind };
   } catch {
     return null;
   }
@@ -288,7 +301,15 @@ export async function downloadInstaller(
 
   const dir = updatesDir();
   await fs.mkdir(dir, { recursive: true });
-  const target = path.join(dir, `AohuangShangpin-${manifest.version}-Setup.exe`);
+  // 增量包与整包分开命名：两者会同时存在（先下过整包、后来发现能走增量），
+  // 混用一个名字会把已校验的另一种内容覆盖掉。
+  const kind: "installer" | "payload" = manifest.kind === "payload" ? "payload" : "installer";
+  const target = path.join(
+    dir,
+    kind === "payload"
+      ? `AohuangShangpin-${manifest.version}-payload.zip`
+      : `AohuangShangpin-${manifest.version}-Setup.exe`,
+  );
   const partial = `${target}.part`;
   const total = Number(manifest.sizeBytes) || 0;
 
@@ -369,7 +390,7 @@ export async function downloadInstaller(
     await fs.writeFile(
       path.join(dir, "pending.json"),
       JSON.stringify({ path: finalPath, version: manifest.version, sha256: hashHex,
-                       downloadedAt: Date.now() }),
+                       kind, downloadedAt: Date.now() }),
       "utf-8",
     );
     return {
@@ -482,6 +503,24 @@ export async function installOnQuit(): Promise<void> {
   const installerTarget = pending.path;
   const logPath = path.join(app.getPath("userData"), "install.log");
 
+  // 增量包：不跑安装器，直接把 app.asar + web 覆盖进 resources（2026-12-04）。
+  //
+  // 为什么值得单独一条路径：整包 71MB 里 99.8% 是 Electron 运行时，
+  // 而每次发版真正变的只有 0.3MB 的代码。走增量时下载从 71MB 降到 0.3MB。
+  // 覆盖由 PowerShell 完成（正在运行的 app.asar 自己覆盖不了自己），
+  // 且脚本内部带备份/回滚 —— 换文件失败会还原旧版本，不会让软件打不开。
+  if (pending.kind === "payload") {
+    const resourcesDir = path.join(path.dirname(app.getPath("exe")), "resources");
+    const encodedPayload = encodePowerShellCommand(payloadInstallPowerShellScript({
+      zipPath: installerTarget,
+      resourcesDir,
+      restartPath: restartTarget,
+      logPath,
+    }));
+    detachPowerShell(encodedPayload, logPath, "run-payload.vbs", "payload-update start");
+    return;
+  }
+
   // 脚本本体在 updateDownload.ts 的纯函数 `installPowerShellScript()` 里。
   //
   // 为什么抽出去：拼 PS 命令是不可见的代码，一个引号错了整条脚本语法报错、
@@ -494,75 +533,7 @@ export async function installOnQuit(): Promise<void> {
     logPath,
     appDir: dir,
   }));
-  const { spawn: _spawn } = await import("node:child_process");
-  const psExe = powershellPath();
-  // ## 必须经 VBS + wscript 以 SW_HIDE 启动（2026-11-23 第五、六个坑，决定性实验）
-  //
-  // 直连 spawn 在 Windows 上**静默失败**：进程被创建、立刻 exit 0、
-  // 脚本一行都不执行、日志一个字节不写。实测六种写法：
-  //
-  //   spawn(ps, [...], {detached:true, stdio:"ignore"})           → FAIL 空文件
-  //   spawn(ps, [...], {detached:true, windowsHide:true})         → FAIL 同上
-  //   spawn(ps, [...], {detached:true, stdio:[null,null,null]})   → FAIL 同上
-  //   spawn(ps, [...], {shell:true})                              → 能跑，但会现黑框
-  //   spawn(ps, [...], {detached:false, windowsHide:true})        → 能跑，父进程一退就跟着死
-  //   spawn("cmd", ["/c","start","/b",ps,...], {windowsHide:true}) → 能跑且脱离，**但会闪一个
-  //         Windows Terminal 窗口**（Electron 无控制台，cmd 必然新建一个，/b 挡不住）
-  //
-  // 真正的解法：把启动命令写进 .vbs，用 `WScript.Shell.Run(cmd, 0, False)` ——
-  // 第二个参数 0 就是 SW_HIDE（创建进程时窗口样式直接是隐藏，不是事后去藏），
-  // 第三个 False 表示不等。wscript.exe 本身是 GUI 子系统程序、无控制台，
-  // 它派生 PowerShell 后立即退出，PowerShell 成为独立进程树根。
-  //
-  // 实测：窗口采样期间无任何新增可见窗口；父进程 400ms 后 exit(0)，
-  // 脚本仍把 `start` 和 4 秒后的 `end` 都写完了（真正脱离）。
-  const vbsPath = path.join(app.getPath("userData"), "run-installer.vbs");
-  // VBS 字符串里只有双引号是特殊字符；PowerShell 命令里不含双引号
-  // （路径都用 psQuote 的单引号包裹），所以无需转义。
-  const command = `${psExe} -WindowStyle Hidden -NonInteractive -EncodedCommand ${encoded}`;
-  await fs.writeFile(
-    vbsPath,
-    `CreateObject("WScript.Shell").Run "${command}", 0, False\r\n`,
-    "ascii",
-  );
-  const child = _spawn(
-    "wscript.exe",
-    ["//nologo", vbsPath],
-    { detached: true, stdio: "ignore", windowsHide: true }
-  );
-  // ## 必须监听 error（2026-11-23 第三个坑）
-  //
-  // 之前写的是 `spawn("powershell.exe", ...)` 然后直接 `.unref()`。
-  // 如果进程起不来（PATH 里没有、或打包环境的 PATH 被裁剪），Node 只会
-  // emit 一个 `error` 事件 —— 没人监听时**完全静默**：不回包、不抛错、
-  // 不写日志。实测表现就是「安装包在、软件优雅退出、什么也没发生、
-  // install.log 一行没有」，比崩溃还难查。
-  //
-  // 现在：① 用绝对路径（%SystemRoot%\System32\WindowsPowerShell\v1.0）；
-  //       ② error 落盘到 install.log，下次一眼能看出是 spawn 失败。
-  child.on("error", (error: Error) => {
-    void fs.appendFile(
-      logPath,
-      `[${new Date().toISOString()}] spawn failed (wscript.exe ${vbsPath}): ${error.message}\n`,
-    ).catch(() => {});
-  });
-  // ## 必须等它真的跑起来（2026-11-23 第四个坑）
-  //
-  // spawn 只是把进程创建请求交给系统，PowerShell 自己冷启动要 300~800ms。
-  // 调用方 `before-quit` 紧接着就 `app.exit(0)`，整个进程树被拆掉时
-  // PowerShell 还没执行到第一行 —— 表现为：日志只有我们的 trace、
-  // `launching:` 一行都没有、安装包原地不动、版本不变。
-  //
-  // 判据用脚本自己写的那行 `launching:`：它落盘就证明 PowerShell 已经
-  // 加载完、脚本已开始执行，之后主进程退出不会影响它（已 detached）。
-  const started = await waitForLaunchMarker(logPath, 15000);
-  if (!started) {
-    await fs.appendFile(
-      logPath,
-      `[${new Date().toISOString()}] powershell did not reach launch marker within 15s (pid=${child.pid ?? "?"})\n`,
-    ).catch(() => {});
-  }
-  child.unref();
+  await detachPowerShell(encoded, logPath, "run-installer.vbs", "launching:");
   // 刻意**不**在这里 discardInstaller()：那会删掉 PowerShell 900ms 后要运行的
   // 安装包（2026-11-23 事故根因）。清理交给上面的 PowerShell，装完再删。
 }
@@ -573,14 +544,65 @@ export async function installOnQuit(): Promise<void> {
  * 轮询而不是监听文件：Windows 上 fs.watch 对「文件还不存在 → 被创建」
  * 的语义不可靠，而这里最多等 15 秒、每 100ms 一次，代价可以忽略。
  */
-async function waitForLaunchMarker(logPath: string, timeoutMs: number): Promise<boolean> {
+async function waitForLaunchMarker(logPath: string, timeoutMs: number,
+                                   marker = "launching:"): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const content = await fs.readFile(logPath, "utf-8").catch(() => "");
-    if (content.includes("launching:")) return true;
+    if (content.includes(marker)) return true;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return false;
+}
+
+/**
+ * 用 VBS + wscript 以 SW_HIDE 方式脱离启动一段 PowerShell（2026-12-04 抽出）。
+ *
+ * 原来这段逻辑内联在 `installOnQuit` 里，只有「跑安装器」一条路径用。
+ * 加增量包之后有两条路径都要用，抽出来避免复制粘贴 —— 这里每一行都是
+ * 踩过坑换来的（见下方注释里 2026-11-23 的六次实测），复制出错代价很高。
+ *
+ * `marker`：脚本开头必须写一行包含这个字符串的日志。等它落盘说明
+ * PowerShell 已经加载完脚本，之后主进程退出也不会打断它。
+ */
+async function detachPowerShell(
+  encodedCommand: string,
+  logPath: string,
+  vbsName: string,
+  marker: string,
+): Promise<boolean> {
+  const { spawn: _spawn } = await import("node:child_process");
+  const psExe = powershellPath();
+  const vbsPath = path.join(app.getPath("userData"), vbsName);
+  // VBS 字符串里只有双引号是特殊字符；PowerShell 命令里不含双引号
+  // （路径都用 psQuote 的单引号包裹），所以无需转义。
+  const command = `${psExe} -WindowStyle Hidden -NonInteractive -EncodedCommand ${encodedCommand}`;
+  await fs.writeFile(
+    vbsPath,
+    `CreateObject("WScript.Shell").Run "${command}", 0, False\r\n`,
+    "ascii",
+  );
+  const child = _spawn(
+    "wscript.exe",
+    ["//nologo", vbsPath],
+    { detached: true, stdio: "ignore", windowsHide: true }
+  );
+  child.on("error", (error: Error) => {
+    void fs.appendFile(
+      logPath,
+      `[${new Date().toISOString()}] spawn failed (wscript.exe ${vbsPath}): ${error.message}\n`,
+    ).catch(() => {});
+  });
+  const started = await waitForLaunchMarker(logPath, 15000, marker);
+  if (!started) {
+    await fs.appendFile(
+      logPath,
+      `[${new Date().toISOString()}] powershell did not reach launch marker `
+      + `(${marker}) within 15s (pid=${child.pid ?? "?"})\n`,
+    ).catch(() => {});
+  }
+  child.unref();
+  return started;
 }
 
 /**

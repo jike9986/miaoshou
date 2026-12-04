@@ -28,6 +28,7 @@
 import hashlib
 import json
 import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,6 +60,79 @@ def sha256_and_size(path: Path) -> tuple[str, int]:
         for chunk in iter(lambda: f.read(262144), b""):
             h.update(chunk)
     return h.hexdigest(), path.stat().st_size
+
+
+# --- 增量包（payload）------------------------------------------------------
+#
+# 2026-12-04 起因：负责人「每次更新太慢了」。
+#
+# 安装包 71 MB，但其中 **99.8% 是 Electron 运行时**，我们自己的代码
+# （app.asar + web/dist）压缩后只有约 0.3 MB。每次更新都重下 71 MB，
+# 而实际变化的只有那 0.3 MB。
+#
+# 所以发版时额外产出一个「增量包」：只含 resources/app.asar 与
+# resources/web。客户端在 Electron 版本没变时只需下这 0.3 MB，
+# 解压覆盖 resources 目录即可 —— 不跑安装器、不重新装 Electron。
+#
+# 安全边界（**不要放宽**）：
+#   · 增量包必须带 sha256，客户端校验不过就丢弃、回退整包
+#   · 必须带 `runtime`（Electron 版本）；客户端 `process.versions.electron`
+#     与之不一致时**必须走整包** —— 运行时都换了，只换 asar 会启动崩溃
+PAYLOAD_MEMBERS = ("resources/app.asar", "resources/web")
+
+
+def build_payload(installer: Path, version: str, out_dir: Path) -> Path:
+    """把 resources/app.asar 与 resources/web 打成一个 zip。
+
+    zip 内路径**相对于 resources 目录**（`app.asar`、`web/...`），
+    这样客户端解压到 `<安装目录>/resources/` 就正好覆盖。
+    """
+    unpacked = installer.parent / "win-unpacked"
+    resources = unpacked / "resources"
+    if not resources.is_dir():
+        raise SystemExit(f"找不到 {resources}，无法生成增量包")
+    for member in ("app.asar", "web"):
+        if not (resources / member).exists():
+            raise SystemExit(f"增量包缺少必要内容：resources/{member}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"AohuangShangpin-{version}-payload.zip"
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.write(resources / "app.asar", "app.asar")
+        for file in sorted((resources / "web").rglob("*")):
+            if file.is_file():
+                zf.write(file, str(Path("web") / file.relative_to(resources / "web")))
+    return target
+
+
+def electron_runtime(unpacked: Path) -> str:
+    """读 Electron 精确版本，作为增量包的运行时标识。
+
+    客户端用 `process.versions.electron` 对照，**必须完全一致**才允许走增量
+    —— 运行时换了还只替换 asar，native 模块与 V8 快照都对不上，启动直接崩。
+
+    取值顺序：
+      1. `win-unpacked/version`（某些 electron-builder 版本会写）；
+      2. `app/node_modules/electron/package.json` 的 version —— 这是 electron-builder
+         实际打进包里的那一个（`app/package.json` 里是 `^31.7.7` 这种范围，不能用）。
+
+    都拿不到就抛错：宁可这次不发增量包，也不能写一个错的 runtime
+    让全量客户端走增量。
+    """
+    marker = unpacked / "version"
+    if marker.is_file():
+        text = marker.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    pkg = Path(__file__).resolve().parent.parent / "app" / "node_modules" / "electron" / "package.json"
+    if pkg.is_file():
+        data = json.loads(pkg.read_text(encoding="utf-8"))
+        version = str(data.get("version") or "").strip()
+        if version:
+            return version
+    raise SystemExit(
+        f"无法确定 Electron 版本（既没有 {marker}，也没有 {pkg}）——"
+        "本次不发增量包，客户端会走整包下载")
 
 
 def main():
@@ -105,6 +179,20 @@ def main():
     # 同名的 latest-Setup.exe 请求被精确匹配的 location 先截走，不会摸到软链接。
     run(f"ln -sf {remote_exe} {REMOTE_DIR}/latest-Setup.exe")
 
+    # 生成并上传增量包（只含 app.asar + web，约 0.3MB）
+    payload_path = build_payload(installer, version, installer.parent)
+    payload_sha, payload_size = sha256_and_size(payload_path)
+    runtime = electron_runtime(installer.parent / "win-unpacked")
+    payload_name = f"AohuangShangpin-{version}-payload-{payload_sha[:8]}.zip"
+    remote_payload = f"{REMOTE_DIR}/{payload_name}"
+    print(f"上传增量包 {payload_path.name} ({payload_size} 字节) -> {payload_name} ...")
+    sftp.put(str(payload_path), remote_payload)
+    sftp.chmod(remote_payload, 0o644)
+    remote_payload_size = run(f"stat -c %s {remote_payload}").strip()
+    if remote_payload_size != str(payload_size):
+        c.close()
+        raise SystemExit(f"增量包上传后大小不符：本地 {payload_size}，服务器 {remote_payload_size}")
+
     # 更新 version.json
     manifest = {
         "version": version,
@@ -114,6 +202,13 @@ def main():
         "notes": notes,
         "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "channel": "stable",
+        # 增量包：客户端在 Electron 版本一致时优先用它（0.3MB vs 71MB）
+        "payload": {
+            "url": f"{DOWNLOAD_BASE}/{payload_name}",
+            "sha256": payload_sha,
+            "sizeBytes": payload_size,
+            "runtime": runtime,
+        },
     }
     content = json.dumps(manifest, indent=2, ensure_ascii=False)
     run(f"cat > {REMOTE_DIR}/version.json << 'ENDJSON'\n{content}\nENDJSON")

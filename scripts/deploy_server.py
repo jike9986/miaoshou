@@ -13,6 +13,8 @@ FILES = [
     ("services/color_service.py",          "services/color_service.py"),
     ("services/schedule_service.py",        "services/schedule_service.py"),
     ("services/setting_service.py",         "services/setting_service.py"),
+    # 版本清单透传 payload（增量包）字段，2026-12-04
+    ("services/system_service.py",          "services/system_service.py"),
     ("services/price_template.py",          "services/price_template.py"),
     ("services/sync_service.py",            "services/sync_service.py"),
     # 认领价格口径（负责人 2026-11-25）：

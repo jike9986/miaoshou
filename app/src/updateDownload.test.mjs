@@ -22,6 +22,8 @@ import {
   MIN_SEGMENT_BYTES,
   createProgressReporter,
   planSegments,
+  planUpdate,
+  payloadInstallPowerShellScript,
   rangeHeader,
   segmentLength,
   segmentsCoverExactly,
@@ -59,10 +61,15 @@ test("rejects http, non-443 ports, credentials and non-exe paths", () => {
   assert.equal(validateUpdateUrl("http://aohuang888.xyz/x.exe"), null);
   assert.equal(validateUpdateUrl("https://aohuang888.xyz:8443/x.exe"), null);
   assert.equal(validateUpdateUrl("https://user:pw@aohuang888.xyz/x.exe"), null);
-  assert.equal(validateUpdateUrl("https://aohuang888.xyz/x.zip"), null);
   assert.equal(validateUpdateUrl("https://aohuang888.xyz/x.exe.sha256"), null);
   assert.equal(validateUpdateUrl("not a url"), null);
   assert.equal(validateUpdateUrl(""), null);
+  // 2026-12-04 起允许 .zip（增量包），但**别的扩展名仍然拒绝**。
+  // 放宽的只是扩展名这一条，域名白名单与 https 限制不变。
+  assert.equal(validateUpdateUrl("https://aohuang888.xyz/x.zip"),
+    "https://aohuang888.xyz/x.zip");
+  assert.equal(validateUpdateUrl("https://aohuang888.xyz/x.rar"), null);
+  assert.equal(validateUpdateUrl("https://aohuang888.xyz/x.msi"), null);
 });
 
 test("explicit port 443 is allowed", () => {
@@ -331,4 +338,89 @@ test("非法字节数不计入", () => {
   report(-5);
   report(Number.NaN);
   assert.deepEqual(seen, [], "0/负数/NaN 不该产生进度回调");
+});
+
+/* ==========================================================================
+ * 增量更新（2026-12-04）
+ *
+ * 负责人：「每次更新太慢了」。
+ *
+ * 安装包 71MB，其中 99.8% 是 Electron 运行时；我们自己的代码
+ * （app.asar + web）压缩后只有约 0.3MB。绝大多数版本运行时没变，
+ * 却每次都让用户重下 71MB。
+ *
+ * 下面钉住「什么时候可以走增量」这个安全边界 —— 判错的后果是
+ * 用户更新完软件直接打不开，所以宁可退回整包。
+ * ======================================================================== */
+
+const MANIFEST = {
+  version: "0.1.83",
+  url: "https://aohuang888.com/miaoshou-downloads/AohuangShangpin-0.1.83-aaaa-Setup.exe",
+  sha256: "a".repeat(64),
+  sizeBytes: 71462572,
+  payload: {
+    url: "https://aohuang888.com/miaoshou-downloads/AohuangShangpin-0.1.83-payload-bbbb.zip",
+    sha256: "b".repeat(64),
+    sizeBytes: 314572,
+    runtime: "31.7.7",
+  },
+};
+
+test("运行时一致时走增量包（0.3MB 而不是 71MB）", () => {
+  const plan = planUpdate(MANIFEST, "31.7.7");
+  assert.equal(plan.mode, "payload");
+  assert.ok(plan.url.endsWith(".zip"));
+  assert.equal(plan.sizeBytes, 314572);
+});
+
+test("运行时不一致必须走整包", () => {
+  // Electron 从 31.7.7 升到 33.x：只换 asar 会启动崩溃
+  const plan = planUpdate(MANIFEST, "33.0.0");
+  assert.equal(plan.mode, "full");
+  assert.ok(plan.url.endsWith(".exe"));
+  assert.match(String(plan.reason || ""), /运行时/);
+});
+
+test("增量包缺校验值时走整包", () => {
+  const broken = { ...MANIFEST, payload: { ...MANIFEST.payload, sha256: "" } };
+  assert.equal(planUpdate(broken, "31.7.7").mode, "full");
+  const bad = { ...MANIFEST, payload: { ...MANIFEST.payload, sha256: "abc" } };
+  assert.equal(planUpdate(bad, "31.7.7").mode, "full");
+});
+
+test("没有 payload 字段时走整包（老清单兼容）", () => {
+  const { payload: _drop, ...noPayload } = MANIFEST;
+  const plan = planUpdate(noPayload, "31.7.7");
+  assert.equal(plan.mode, "full");
+  assert.ok(plan.url.endsWith(".exe"));
+});
+
+test("增量包装脚本必须带备份与回滚", () => {
+  const script = payloadInstallPowerShellScript({
+    zipPath: "C:/updates/payload.zip",
+    resourcesDir: "D:/app/resources",
+    restartPath: "D:/app/AohuangShangpin.exe",
+    logPath: "C:/updates/install.log",
+  });
+  // 换文件前先备份
+  assert.match(script, /app\.asar\.bak/);
+  assert.match(script, /web\.bak/);
+  // 失败要还原（否则软件打不开且无法回退）
+  assert.match(script, /rollback done/);
+  assert.match(script, /Move-Item[^;]*bakAsar/);
+  // 成功要重启
+  assert.match(script, /Start-Process -FilePath \$exe/);
+  // 开头就要写 marker，主进程靠它确认脚本已跑起来
+  assert.match(script, /payload-update start/);
+});
+
+test("增量包 URL 允许 .zip，但仍然只认白名单域名和 https", () => {
+  assert.ok(validateUpdateUrl("https://aohuang888.com/x/payload.zip"));
+  assert.ok(validateUpdateUrl("https://aohuang888.xyz/x/payload.zip"));
+  // 域名不在白名单
+  assert.equal(validateUpdateUrl("https://evil.com/payload.zip"), null);
+  // 非 https
+  assert.equal(validateUpdateUrl("http://aohuang888.com/payload.zip"), null);
+  // 扩展名仍然受限
+  assert.equal(validateUpdateUrl("https://aohuang888.com/payload.rar"), null);
 });

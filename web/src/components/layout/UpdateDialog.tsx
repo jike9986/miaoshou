@@ -69,6 +69,8 @@ function UpdateDialogContent({
       url: String(version.url || ""),
       sha256: String(version.sha256 || ""),
       sizeBytes: version.sizeBytes ?? undefined,
+      // 增量包：主进程据此判断能否只下 0.3MB（见 planUpdate）
+      payload: version.payload ?? undefined,
       notes: version.notes ?? undefined,
     };
     if (!manifest.url || !manifest.sha256) {

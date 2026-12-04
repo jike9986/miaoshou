@@ -109,6 +109,11 @@ def check_update(*, refresh: bool = True, manifest_url: str = "",
         "url": download or None,
         "sha256": str(manifest.get("sha256") or "") or None,
         "sizeBytes": manifest.get("sizeBytes"),
+        # 增量包（2026-12-04）：只含 app.asar + web，约 0.3MB。
+        # 客户端在 Electron 版本与 payload.runtime 一致时走它，
+        # 避免每次都重下 71MB 整包。字段原样透传，判定逻辑在客户端
+        # （`planUpdate`）—— 服务端不做判断，否则老客户端拿不到该走整包的信号。
+        "payload": manifest.get("payload") or None,
         "notes": str(manifest.get("notes") or ""),
         "publishedAt": str(manifest.get("publishedAt") or ""),
         "channel": str(manifest.get("channel") or UPDATE_CHANNEL),
