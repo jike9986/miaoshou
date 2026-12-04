@@ -60,12 +60,13 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
   const queryClient = useQueryClient();
 
   // 删除任务记录：只删本地批次台账，妙手侧已发出的商品不受影响。
+  // 用任务自己的账号（列表现在是跨账号的，见 detailAccountId 那段注释）。
   const removeJob = useMutation({
-    mutationFn: (batchId: string) =>
+    mutationFn: (params: { batchId: string; accountId: string }) =>
       api.del<{ deleted: number }>(
-        "/claim-jobs/" + encodeURIComponent(batchId),
+        "/claim-jobs/" + encodeURIComponent(params.batchId),
         undefined,
-        { query: { accountId } },
+        { query: { accountId: params.accountId } },
       ),
     onSuccess: () => {
       toast.success("任务记录已删除");
@@ -110,11 +111,11 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
   // 5 个店发 10 件、1 个店失败时整批重发，会把另外 4 个店已经发出去的
   // 40 件再发一遍，等于凭空多建 40 件商品。
   const retryJob = useMutation({
-    mutationFn: (batchId: string) =>
+    mutationFn: (params: { batchId: string; accountId: string }) =>
       api.post<PublishJobRetryResponse>(
-        `/publish-jobs/${encodeURIComponent(batchId)}/retry`,
+        `/publish-jobs/${encodeURIComponent(params.batchId)}/retry`,
         {},
-        { query: { accountId }, timeoutMs: 30_000 },
+        { query: { accountId: params.accountId }, timeoutMs: 30_000 },
       ),
     onSuccess: (data) => {
       toast.success(data.message || "已提交重试", {
@@ -130,10 +131,19 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
       toast.error("重试失败", { description: apiErrorMessage(error) });
     },
   });
+  // 明细/删除/重试都要用**该任务自己的账号**，不能用界面上当前选中的账号。
+  //
+  // 2026-12-04：批次列表改成「该操作者的全部任务」之后（一个发布动作会按
+  // 商品所属账号拆成多个任务），沿用当前选中的 accountId 去查明细，
+  // 对别的账号的任务就会 404。这里按 job.accountId 回退。
+  const expandedJob = list.data?.items.find((row) => row.id === expanded);
+  const detailAccountId = expandedJob?.accountId ?? accountId;
   const detail = useQuery({
-    queryKey: queryKeys.claimJobs.detail(operatorId, accountId, expanded ?? "none"),
-    queryFn: () => api.get<BatchDetailResponse>(`/claim-jobs/${encodeURIComponent(expanded!)}`, { query: { accountId } }),
-    enabled: Boolean(accountId && expanded),
+    queryKey: queryKeys.claimJobs.detail(operatorId, detailAccountId, expanded ?? "none"),
+    queryFn: () => api.get<BatchDetailResponse>(
+      `/claim-jobs/${encodeURIComponent(expanded!)}`,
+      { query: { accountId: detailAccountId } }),
+    enabled: Boolean(detailAccountId && expanded),
     refetchOnMount: "always",
     refetchInterval: (query) => ["pending", "running"].includes(query.state.data?.batch.status ?? "") ? 3000 : false,
   });
@@ -147,7 +157,6 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
           variant="secondary"
           icon={<RefreshCw className="size-3.5" />}
           loading={list.isFetching || refreshLogs.isPending}
-          disabled={!accountId}
           onClick={() => {
             void list.refetch();
             if (expanded) void detail.refetch();
@@ -169,8 +178,8 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
           }}
         >刷新任务</Button>
       </div>
-      {!accountId && <p className="text-sm text-fg-muted">连接妙手账号后查看任务。</p>}
-      {list.isLoading && accountId && <p className="text-sm text-fg-muted">正在加载任务…</p>}
+      {/* 列表现在是跨账号的任务台账，不再要求先选账号才能看 */}
+      {list.isLoading && <p className="text-sm text-fg-muted">正在加载任务…</p>}
       {list.isError && <ErrorState title="任务加载失败" description={apiErrorMessage(list.error)} onRetry={() => void list.refetch()} />}
       {list.data?.items.length === 0 && <p className="text-sm text-fg-muted">当前妙手账号暂无认领任务。选中仓库商品后，点击认领即可在这里查看进度。</p>}
       {list.data?.items.map((job) => {
@@ -239,8 +248,12 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
                   <Button
                     size="sm"
                     variant="secondary"
-                    loading={retryJob.isPending && retryJob.variables === job.id}
-                    onClick={() => retryJob.mutate(job.id)}
+                    loading={retryJob.isPending
+                      && retryJob.variables?.batchId === job.id}
+                    onClick={() => retryJob.mutate({
+                      batchId: job.id,
+                      accountId: job.accountId ?? accountId ?? "",
+                    })}
                   >重试失败店铺</Button>
                 )}
                 <Button
@@ -256,10 +269,15 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
                     size="sm"
                     variant="ghost"
                     className="text-danger-600 hover:text-danger-700"
-                    loading={removeJob.isPending && removeJob.variables === job.id}
+                    loading={removeJob.isPending
+                      && removeJob.variables?.batchId === job.id}
                     onClick={() => {
                       if (window.confirm("删除这条任务记录？（只删本地台账，妙手侧商品不受影响）")) {
-                        removeJob.mutate(job.id);
+                        // 用任务自己的账号：列表现在跨账号，不能用当前选中账号
+                        removeJob.mutate({
+                          batchId: job.id,
+                          accountId: job.accountId ?? accountId ?? "",
+                        });
                       }
                     }}
                   >删除</Button>

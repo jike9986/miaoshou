@@ -119,11 +119,16 @@ export function WarehousePage() {
   // 店铺必须与账号配对校验：账号换了而存档里还是别人的店时返回 null，
   // 调用方走「请先选择店铺」，不会把认领静默写进别人的店。
   const currentShopId = useScopedShopId(accountId);
-  // Keep tracking a submitted task when the user returns to the product list.
+  // 批次是**任务台账**，不按当前选中的商品账号过滤（2026-12-04）。
+  //
+  // 负责人：「为什么创建了批次里面不显示」。
+  // 一个发布动作会按商品所属账号拆成多个任务，而界面一次只选中一个账号，
+  // 原来带上 accountId 就导致「刚建好的任务一个都不显示」——
+  // 弹窗却还写着「可到批次查看进度」。
+  // 权限边界在后端（学员只能看到自己建的），这里不传账号即可。
   const claimJobs = useQuery({
-    queryKey: queryKeys.claimJobs.list(operatorId, accountId),
-    queryFn: () => api.get<BatchListResponse>("/claim-jobs", { query: { accountId } }),
-    enabled: Boolean(accountId),
+    queryKey: queryKeys.claimJobs.list(operatorId, "all"),
+    queryFn: () => api.get<BatchListResponse>("/claim-jobs"),
     refetchOnMount: "always",
     refetchOnWindowFocus: "always",
     refetchInterval: (state) => state.state.data?.items.some(

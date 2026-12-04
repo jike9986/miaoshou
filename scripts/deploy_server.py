@@ -50,6 +50,9 @@ FILES = [
     # 账号解绑端点（2026-12-01）：学员删自己绑定的妙手账号。
     # 原来只有 AdminDep 的 DELETE，学员 403；新加的 /binding 端点在 auth.py。
     ("api/auth.py",                         "api/auth.py"),
+    # 任务台账接口。2026-12-04 改成 accountId 可选（跨账号列出任务），
+    # 漏了它服务器会留着旧版接口，前端不传 accountId 直接 422。
+    ("api/claim_jobs.py",                   "api/claim_jobs.py"),
     ("services/publish_service.py",         "services/publish_service.py"),
     ("services/group_service.py",           "services/group_service.py"),
     ("api/system.py",                       "api/system.py"),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -37,6 +38,30 @@ MAX_ITEMS = 5000
 #
 # 这个超时是最后一道闸：超过它，任何一次新建认领都会顺手把这条标记成失败。
 STALE_JOB_SECONDS = 30 * 60
+
+# 商品被别的任务占着时，认领等多久（2026-12-04）。
+#
+# 现场：负责人先发起发布任务（68 件），两分钟后又对同一批商品发起认领，
+# 认领一秒内 68 件全失败，提示「这件正在发布中，请等上一轮结束」。
+# 两个都是我们自己的任务，发布跑完锁就自动释放，认领排队等一下就行，
+# 不该让人手工重试。
+#
+# 步长 10 秒、上限 10 分钟：发布 68 件大约 3~8 分钟，够它跑完。
+# 超过上限说明对面真的卡死了（那时候报失败是对的，但也说明有别的问题）。
+BUSY_WAIT_STEP_SECONDS = 10
+BUSY_WAIT_MAX_SECONDS = 10 * 60
+
+
+def _is_busy_conflict(exc: BaseException) -> bool:
+    """是不是「商品正被另一个任务占用」的互斥冲突（2026-12-04）。
+
+    只认 `CONFLICT_BUSY`。这个码专门表示「等一会儿就能成」，
+    与真正的参数错、上游错区分开（见 core/errors.py 里两个码的注释）。
+    上游错误绝不能当成 BUSY 去等 —— 等多久上游也不会好。
+    """
+    return (isinstance(exc, errors.AppError)
+            and str(getattr(exc, "code", "") or "") == errors.CONFLICT_BUSY)
+
 COPY_BATCH_SIZE = 100
 
 
@@ -284,10 +309,34 @@ def get(db: Session, batch_id: str, account_id: int,
     return batch
 
 
-def list_jobs(db: Session, account_id: int, limit: int,
+def list_jobs(db: Session, account_id: int | None, limit: int,
               operator: Operator | None = None) -> dict[str, Any]:
-    # Filtering the JSON in Python keeps SQLite and PostgreSQL behaviour consistent.
-    query = db.query(Batch).filter(Batch.account_id == account_id)
+    """任务台账。`account_id=None` 表示**看这个操作者的全部任务**。
+
+    ## 为什么必须支持「全部账号」（2026-12-04）
+
+    负责人：「为什么创建了批次里面不显示」。
+
+    实物数据：界面选的是「吴丽玲 / c wll shop」，点发布后建出两个任务：
+
+        pub_9fd2b95f3c99  acc=9（梁静）   shop=19956376,20080061
+        pub_8d44f6a33464  acc=12（奚佳玥） shop=19977183,20193320
+
+    一个发布动作会把**多个账号**下的商品按账号拆成多个任务
+    （`publish_job_service.create` 按商品所属账号分组）。而原来这里
+    `filter(Batch.account_id == account_id)` 只查当前选中的那个账号，
+    于是刚建的两个任务在界面上**一个都不显示** —— 弹窗还写着
+    「可到批次查看进度」，用户去了却什么都没有。
+
+    批次是**任务台账**，不是商品列表的下级视图，不该被「商品当前选中
+    哪个账号」过滤掉。所以这里放开成业务语义上的「我的任务」。
+
+    权限：非全局操作者（学员）仍然只能看到自己建的任务（operator_id 过滤），
+    不会因为放开账号维度就看到别人的。
+    """
+    query = db.query(Batch)
+    if account_id is not None:
+        query = query.filter(Batch.account_id == account_id)
     if not _is_global_operator(operator):
         query = query.filter(Batch.operator_id == operator.id)
     rows = query.order_by(Batch.created_at.desc()).all()
@@ -328,18 +377,41 @@ def recover_interrupted_on_startup() -> int:
     db = SessionLocal()
     try:
         for batch in db.query(Batch).filter(Batch.status.in_(["pending", "running"])).all():
-            if (batch.settings or {}).get("kind") != KIND:
+            kind = (batch.settings or {}).get("kind")
+            # 2026-12-04 扩到 publish_job：原来只收尾认领任务，
+            # 发布任务重启后会**永远停在「进行中」**。
+            #
+            # 现场（负责人截图：进行中 · 店铺 19897907 · 0/68 件 · 待处理 68）：
+            # `pub_e3a6cd553e0b` 建于 17:26，24 分钟 `updated_at` 没动，
+            # 进度还写着「正在发布第 1/1 个店铺，单店约 30~60 秒」。
+            # 真因是当天多次重启服务（0.1.75/76/77 发版）把后台线程杀了，
+            # 而 `publish_job_service.run()` 只从 `pending` 起跑，
+            # 没有任何代码会接手 `running` 的残留 —— 于是它永远挂着，
+            # 还会一直占着那 68 件商品的锁，把后续认领全挡在门外。
+            if kind not in VISIBLE_KINDS:
                 continue
+            is_publish = kind == "publish_job"
+            interrupted = ("服务中断，发布结果未知，请先到妙手核对后再重试"
+                           if is_publish else
+                           "服务中断，认领结果未知，请先到采集箱核对")
             for item in batch_service.items_of(db, batch.id):
                 if item.status != "running":
                     continue
                 item.status = "failed"
-                item.message = "服务中断，认领结果未知，请先到采集箱核对"
-                batch.results = [*(batch.results or []), {"detailId": item.detail_id,
-                                 "status": "failed", "message": item.message, "at": now_ts()}]
-                batch.current_index = int(batch.current_index or 0) + 1
+                item.message = interrupted
+                if not is_publish:
+                    batch.results = [*(batch.results or []),
+                                     {"detailId": item.detail_id,
+                                      "status": "failed", "message": item.message,
+                                      "at": now_ts()}]
+                    batch.current_index = int(batch.current_index or 0) + 1
             batch.status = "failed"
-            batch.errors = [*(batch.errors or []), "服务中断，未处理商品仍为待处理"]
+            batch.errors = [*(batch.errors or []), interrupted]
+            # 进度也要落到 failed，否则界面读 settings.progress 仍显示进行中
+            batch.settings = {**(batch.settings or {}), "progress": {
+                **((batch.settings or {}).get("progress") or {}),
+                "stage": "failed",
+                "interrupted": True}}
             batch.finished_at = now_ts()
             batch.updated_at = now_ts()
             count += 1
@@ -388,7 +460,22 @@ def run(batch_id: str) -> None:
         #
         # 类目树在整个认领周期内不变（同一个站点），完全可以提出来共享。
         category_trees: dict[str, Any] = {}
-        for start in range(0, len(source_items), COPY_BATCH_SIZE):
+        # 因为「商品被别的任务占着」而等待的累计秒数（见 BUSY_WAIT_* 常量）
+        waited = 0
+        # 等锁的墙钟截止时间（None 表示还没开始等）
+        busy_deadline: float | None = None
+        # 用 while 而不是 for：撞到 BUSY 时要**重跑同一块**。
+        #
+        # 2026-12-04 踩到的坑（被真跑测试抓出来的）：原来是
+        # `for start in range(...)`，BUSY 分支里 `continue` 会直接推进到
+        # 下一个 start —— 而单块任务（≤100 件）根本没有下一个 start，
+        # 于是那一块**一次都没重跑**，批次还被标成 done。
+        # 表现就是「显示成功，但商品一件没处理」。
+        #
+        # while + 手动 `start += COPY_BATCH_SIZE` 之后，BUSY 分支的
+        # `continue` 回到同一个 start，才是真正的「排队等锁再干活」。
+        start = 0
+        while start < len(source_items):
             chunk = source_items[start:start + COPY_BATCH_SIZE]
             chunk_ids = item_ids[start:start + len(chunk)]
             for item_id in chunk_ids:
@@ -498,8 +585,45 @@ def run(batch_id: str) -> None:
                 db.rollback()
                 succeeded = set()
                 failure_messages = {}
-                unknown_message = f"处理失败或结果未知，请先在采集箱核对：{exc}"[:500]
+                # 「正被另一个任务占着」要排队等待，不能整批判失败（2026-12-04）。
+                #
+                # 现场：负责人 17:26 发起发布任务（68 件），17:28 又对同一批商品
+                # 发起认领，认领**一秒内 68 件全失败**，提示
+                # 「这件正在发布中，请等上一轮结束」。
+                #
+                # 这是两个我们自己的任务在抢同一批商品的锁（core/locks.py 的
+                # 会话级互斥）。互斥本身是对的 —— 同一件商品不能边发布边认领。
+                # 但**不该让用户去手工重试**：发布任务跑完锁自然释放，认领
+                # 只要排队等它就行。
+                #
+                # 所以这里识别 CONFLICT_BUSY：不判失败，睡一会儿重跑同一块。
+                # 上限 BUSY_WAIT_MAX_SECONDS，超时才按失败处理（那时候确实
+                # 有别的任务卡死了，得让人知道）。
+                if _is_busy_conflict(exc):
+                    # 用**墙钟截止时间**而不是累加 slept 秒数：
+                    # 步长被配成 0（或未来改成动态退避）时，累加式上限会
+                    # 变成死循环 —— 加不出秒数就永远不超限。
+                    if busy_deadline is None:
+                        busy_deadline = time.monotonic() + BUSY_WAIT_MAX_SECONDS
+                    remaining = busy_deadline - time.monotonic()
+                    if remaining > 0:
+                        waited = BUSY_WAIT_MAX_SECONDS - int(remaining)
+                        logger.info(
+                            "Claim job %s 等待其他任务释放商品锁（已等 %d 秒）",
+                            batch_id, waited)
+                        db.expire_all()
+                        batch = batch_service.get(db, batch_id)
+                        batch.settings = {**(batch.settings or {}), "progress": {
+                            **((batch.settings or {}).get("progress") or {}),
+                            "stage": "waiting_lock",
+                            "waitSeconds": waited}}
+                        batch.updated_at = now_ts()
+                        db.commit()
+                        time.sleep(min(BUSY_WAIT_STEP_SECONDS, remaining))
+                        # 不推进 start：while 循环会重跑同一块
+                        continue
                 stop_after_chunk = True
+                unknown_message = f"处理失败或结果未知，请先在采集箱核对：{exc}"[:500]
                 logger.warning("Claim job %s batch at %s failed", batch_id, start, exc_info=True)
             db.expire_all()
             batch = batch_service.get(db, batch_id)
@@ -521,6 +645,9 @@ def run(batch_id: str) -> None:
             db.commit()
             if stop_after_chunk:
                 break
+            # 只有真正处理完一块才推进；BUSY 等待走的是上面的 continue，
+            # 不会执行到这里，所以同一块会被重跑。
+            start += COPY_BATCH_SIZE
         batch.status = (
             "failed"
             if any(row.status == "failed" for row in batch_service.items_of(db, batch_id))

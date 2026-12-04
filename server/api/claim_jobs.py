@@ -34,10 +34,18 @@ def create_job(payload: PublishRequest, background: BackgroundTasks, db: DbSessi
 
 
 @router.get("")
-def list_jobs(db: DbSession, operator: OperatorDep, accountId: str,
+def list_jobs(db: DbSession, operator: OperatorDep, accountId: str | None = None,
               limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-    account = account_service.require_account(db, accountId)
-    return claim_job_service.list_jobs(db, account.id, limit, operator=operator)
+    """任务台账。不传 accountId 就是「该操作者的全部任务」。
+
+    `accountId` 从必填改成可选（2026-12-04）：一个发布动作会按商品所属
+    账号拆成多个任务，只查当前选中账号会让刚建的任务全都不显示
+    （负责人：「为什么创建了批次里面不显示」）。
+    权限边界仍然由 `list_jobs` 里的 operator_id 过滤保证。
+    """
+    account = account_service.require_account(db, accountId) if accountId else None
+    return claim_job_service.list_jobs(
+        db, account.id if account else None, limit, operator=operator)
 
 
 @router.get("/{batch_id}")
