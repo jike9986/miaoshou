@@ -5,6 +5,7 @@ import { api, apiErrorMessage } from "@/lib/api";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatDate } from "@/lib/utils";
 import type {
+  Batch,
   BatchDetailResponse,
   BatchListResponse,
   PublishJobRetryResponse,
@@ -110,6 +111,31 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
   // 为什么不能「整批重发」（负责人 2026-11-19）：发布不可撤销。
   // 5 个店发 10 件、1 个店失败时整批重发，会把另外 4 个店已经发出去的
   // 40 件再发一遍，等于凭空多建 40 件商品。
+  // 「继续」中断的认领任务：后端只重新排队没跑过的商品，
+  // 结果未知的那部分（可能已建出草稿）不会被带上，需要人工核对。
+  const continueJob = useMutation({
+    mutationFn: (params: { batchId: string; accountId: string; remaining: number }) =>
+      api.post<{ batch: Batch; skipped: number }>(
+        `/claim-jobs/${encodeURIComponent(params.batchId)}/continue`,
+        {},
+        { query: { accountId: params.accountId }, timeoutMs: 60_000 },
+      ),
+    onSuccess: (data, params) => {
+      const skipped = data.skipped ?? 0;
+      toast.success(`已继续未完成的 ${params.remaining} 件`, {
+        description: skipped > 0
+          ? `另有 ${skipped} 件结果未知，未自动重跑 —— 请先到采集箱核对，避免重复建草稿`
+          : undefined,
+        duration: 8000,
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.claimJobs.all });
+      void list.refetch();
+    },
+    onError: (error: Error) => {
+      toast.error("继续失败", { description: apiErrorMessage(error) });
+    },
+  });
+
   const retryJob = useMutation({
     mutationFn: (params: { batchId: string; accountId: string }) =>
       api.post<PublishJobRetryResponse>(
@@ -226,6 +252,12 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
         // 有失败件且任务已结束 → 可以只重试失败的那部分。
         // 在跑的不给按钮（后端也会 409），全部成功的不给按钮（后端会 400）。
         const canRetry = !active && completedFailures > 0;
+        // 认领任务中断后能「继续」：只重新排队**还没处理过**的商品。
+        // （负责人 2026-12-04：「这种中断的怎么继续没有继续按键吗」）
+        // 结果未知的那部分不带（上游可能已经建出草稿，重认领会重复），
+        // 所以按钮上标出「剩余 N 件」，N = total - 已结束的件数。
+        const pendingItems = Math.max(0, total - done);
+        const canContinue = !active && !isPublishJob && pendingItems > 0;
         const failedShopIds = Array.from(new Set(
           job.results
             .filter((row) => row.status === "failed")
@@ -244,6 +276,19 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
               <div className="ml-auto flex items-center gap-1">
                 {/* 单店重试：只重跑失败的店铺 / 失败的商品，已成功的一件都不碰。
                     整批重发会把已经发成功的店铺再发一遍（发布不可撤销）。 */}
+                {canContinue && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={continueJob.isPending
+                      && continueJob.variables?.batchId === job.id}
+                    onClick={() => continueJob.mutate({
+                      batchId: job.id,
+                      accountId: job.accountId ?? accountId ?? "",
+                      remaining: pendingItems,
+                    })}
+                  >继续未完成（{pendingItems} 件）</Button>
+                )}
                 {canRetry && isPublishJob && (
                   <Button
                     size="sm"

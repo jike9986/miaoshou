@@ -101,6 +101,51 @@ def create(db: Session, body: dict[str, Any], account_id: int, operator_id: int 
     return batch
 
 
+def continue_job(db: Session, batch_id: str, account_id: int,
+                 operator: Operator | None = None) -> Batch:
+    """「继续」一个中断的认领任务：把**还没处理过**的商品重新排一个任务。
+
+    ## 为什么要有这个（2026-12-04）
+
+    负责人：「这种中断的怎么继续没有继续按键吗」。
+
+    现场：500 件的认领跑到 100 件被中断（服务重启），界面显示
+    「失败 · 100/500 件 · 20%」，只能「查看明细」和「删除」——
+    剩下 400 件没有任何入口能继续，只能重新去仓库里再选一遍。
+
+    ## 只继续 pending 的，绝不碰 failed 的
+
+    两类子项必须分开，因为**风险完全不同**：
+
+      · `pending`（从来没跑过）→ 重跑是安全的，继续的就是它们
+      · `failed` + 「结果未知」→ 上游可能**已经把草稿建出来了**，
+        再认领一次会多出一份重复草稿。这类必须人工先去采集箱核对，
+        所以这里**不带它们**，并且在返回里说明有多少件被留下。
+      · `ok` → 已经成功，当然不重跑
+
+    返回新建的批次；调用方拿它去投递后台任务。
+    """
+    source = get(db, batch_id, account_id, operator)
+    if (source.settings or {}).get("kind") != KIND:
+        raise errors.validation("只有认领任务可以继续", field="batchId")
+    if source.status in {"pending", "running"}:
+        raise errors.busy("这个任务还在跑，等它结束再继续", batchId=batch_id)
+    items = batch_service.items_of(db, batch_id)
+    pending_ids = [str(item.detail_id) for item in items
+                   if item.status in {"pending", "running"}]
+    if not pending_ids:
+        raise errors.validation(
+            "没有可继续的商品：剩下的都是已成功或结果未知的。"
+            "结果未知的那些请先到采集箱核对", field="batchId")
+    body = {
+        "confirm": True,
+        "claimOnly": True,
+        "shopId": source.shop_id,
+        "items": [{"warehouseId": value} for value in pending_ids],
+    }
+    return create(db, body, account_id, source.operator_id)
+
+
 def reap_stale(db: Session, *, account_id: int | None = None) -> int:
     """把长时间没动静的 pending/running 认领批次标记为失败。
 

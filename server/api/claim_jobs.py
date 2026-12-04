@@ -58,6 +58,28 @@ def job_detail(batch_id: str, db: DbSession, operator: OperatorDep,
                       for row in batch_service.items_of(db, batch.id)]}
 
 
+@router.post("/{batch_id}/continue", status_code=201)
+def continue_job(batch_id: str, background: BackgroundTasks, db: DbSession,
+                 operator: OperatorDep, accountId: str) -> dict[str, Any]:
+    """继续一个中断的认领任务：只把**还没处理过**的商品重新排队。
+
+    结果未知的那部分不会被带上（上游可能已经建出草稿，重认领会重复），
+    必须由人先去采集箱核对。返回里的 `skipped` 就是这个数量。
+    """
+    require_writable(db)
+    account = account_service.require_account(db, accountId)
+    source = claim_job_service.get(db, batch_id, account.id, operator=operator)
+    items = batch_service.items_of(db, source.id)
+    skipped = sum(1 for item in items if item.status == "failed")
+    batch = claim_job_service.continue_job(db, batch_id, account.id, operator=operator)
+    db.commit()
+    background.add_task(claim_job_service.run, batch.id)
+    return {"batch": batch_service.serialize(batch), "skipped": skipped}
+
+
+@router.delete("/{batch_id}")
+
+
 @router.delete("/{batch_id}")
 def delete_job(batch_id: str, db: DbSession, operator: OperatorDep,
                accountId: str) -> dict[str, Any]:
