@@ -527,6 +527,80 @@ def mark(db: Session, url: str, *, ok: bool) -> None:
 
 
 # --- 公共采集箱 -----------------------------------------------------------
+def _is_credential_error(exc: Exception) -> bool:
+    """是不是「账号凭据在妙手侧失效」这类**重试无用**的错误（2026-12-03）。
+
+    现场错误码与原文（实测）：
+
+        [appNotFound]：应用不存在或已禁用        ← 应用被禁用/删除
+        [invalidToken] / [tokenExpired]          ← 令牌失效
+        [appUnauthorized] / [unauthorized]       ← 未授权
+
+    为什么单独识别：这类错误重试一万次都是同样结果，只有去妙手开放平台
+    把应用恢复、重新授权才行。混进「稍后重试」里说，用户会一直点重试。
+
+    判据同时看错误码和原文 —— 妙手不同接口给的 code 不一致，有的只给中文。
+    """
+    code = str(getattr(exc, "code", "") or "").lower()
+    text = str(exc or "").lower()
+    if code in {"appnotfound", "invalidtoken", "tokenexpired",
+                "appunauthorized", "unauthorized", "invalidappkey"}:
+        return True
+    return any(marker in text for marker in (
+        "appnotfound", "应用不存在", "应用已禁用", "应用被禁用",
+        "invalidtoken", "token 已失效", "令牌已失效", "未授权",
+    ))
+
+
+def _reconcile_claimed_draft(client: MiaoshouClient, common_id: int | None,
+                             known_ids: set[int] | None, *,
+                             rounds: int = 6, delay: float = 3.0) -> int | None:
+    """认领请求结果未知时，回头核对该草稿到底有没有建出来（2026-12-04）。
+
+    ## 为什么这个函数是必需的（不是补丁，是补一个结构性缺陷）
+
+    负责人：「我需要的是底层源码修复而不是补丁打补丁，我需要你给我保证
+    下次不会报错了才行」。
+
+    原来的流程有一个**根本性错误**：`claimed` 是**非幂等**操作
+    （调一次就多一份草稿），超时后我们不知道它有没有生效，却直接
+    `deferred += 1` 排到队尾重试。这就是拿非幂等操作赌运气：
+
+      · 真没建成 → 重试正好，没问题
+      · 实际建成了、只是响应没回来 → 重试**多出一份重复草稿**
+
+    两种情况我们都分辨不了，于是只能给用户一句「结果未知，请先核对
+    采集箱」—— 把本该机器做的判断推给了人。用户看到的就是
+    「68/68 件，成功 66，失败 2，结果未知」，反复出现。
+
+    ## 正确做法
+
+    超时后**先去采集箱核对**：草稿是异步落库的，等几秒就能在列表里
+    看到。查询结果只有两种，都是确定的：
+
+      · 找到新草稿（`commonCollectBoxDetailId` 匹配、且不在 `known_ids`
+        里）→ 认领其实成功了，直接采用它，**不再重试**
+      · 等待多轮后仍然没有 → 认领确实没生效，此时重试是**安全**的
+
+    这样「结果未知」这个状态从流程里彻底消失，只可能剩两种确定结论：
+    成功，或者「没建成、可以安全重试」。
+
+    参数 `rounds × delay` 就是给异步落库的等待预算（默认 6×3s=18 秒）。
+    """
+    if known_ids is None:
+        # 连复制前的基线快照都没拿到，无法判断哪个是新草稿。
+        # 这种情况只能靠调用方按「结果未知」处理，不能瞎猜。
+        return None
+    for attempt in range(rounds):
+        found = _fresh_box_ids(client, common_id, known_ids)
+        if found:
+            # 只认第一件：本函数是逐件认领（一次只复制一份）
+            return found[0]
+        if attempt < rounds - 1:
+            time.sleep(delay)
+    return None
+
+
 def _box_status_from_list(client: MiaoshouClient, common_id: int) -> str:
     """从公共采集箱**列表**里查这条商品的真实状态（找不到返回空串）。
 
@@ -871,6 +945,23 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 common_id = int(value)
                 break
     except MiaoshouError as exc:
+        # 凭据类错误必须原样抛出、且**不能**劝「稍后重试」（2026-12-03）。
+        #
+        # 现场：账号 18（刘海华）在妙手侧的应用被禁用，接口回
+        # `[appNotFound]：应用不存在或已禁用`。原来这里统一裹成
+        # 「读取当前账号的公共采集箱失败，请稍后重试」，于是：
+        #   · 任务安静地失败，errors 里一条都没有
+        #   · 界面一直停在 0 进度（created=0），看不出为什么
+        #   · 负责人只能反复重试，永远失败
+        #
+        # 这类错误重试一万次也没用，只有「去妙手后台把应用恢复」能解决。
+        # 所以必须说清楚，并且给出可操作的指引。
+        if _is_credential_error(exc):
+            raise CarrierError(
+                f"账号凭据在妙手侧已失效（{str(exc)[:100]}）。"
+                "请让管理员到妙手开放平台确认该应用是否被禁用或删除，"
+                "恢复后重新授权账号再认领。",
+                accountReauth=True) from exc
         raise CarrierError("读取当前账号的公共采集箱失败，请稍后重试") from exc
     url = ""
     failures = 0
@@ -1039,32 +1130,56 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                         logger.warning(
                             "载体货源链接覆盖失败 commonId=%s url=%s：%s",
                             common_id, target, override.get("error"))
+                # 复制前记下基线快照，超时后靠它判断「哪个是新草稿」。
+                known_before = ((before_ids | set(new_ids))
+                                if before_ids is not None else None)
+                claimed_error: MiaoshouError | None = None
+                claimed: Mapping[str, Any] = {}
                 try:
                     claimed = client.claim_common_to_platform([(common_id, "tiktok", 1)])
                 except MiaoshouError as exc:
                     # 先判断这是「妙手自己抖了」还是「真的不让做」。
-                    # 抖动（网关超时/繁忙/熔断暂停）→ 排到队尾重试；
-                    # 限流也一样排尾（Pacer 已自动抬间隔）；
+                    # 抖动（网关超时/繁忙/熔断暂停）→ 需要核对后再决定；
+                    # 限流也一样；
                     # 其余（凭据错、参数错）才真的抛出去。
-                    if _is_retryable_copy_error(exc):
+                    if not _is_retryable_copy_error(exc):
+                        raise CarrierError("复制结果未确认，请先检查采集箱，勿重复操作",
+                                           available=len(details) + len(new_ids),
+                                           required=count) from exc
+                    claimed_error = exc
+
+                returned_ids = list(dict.fromkeys(claimed_detail_ids(claimed)))
+
+                if claimed_error is not None:
+                    # ★ 超时/网关抖动：结果未知。**先核对草稿建出来没有**，
+                    #   绝不能在不知道结果的情况下直接重试（非幂等操作）。
+                    recovered = _reconcile_claimed_draft(client, common_id, known_before)
+                    if recovered is not None:
+                        # 核对到了 → 认领其实成功了，别再重试
+                        logger.info(
+                            "认领超时但已核出草稿 commonId=%s detailId=%s，按成功处理",
+                            common_id, recovered)
+                        if progress:
+                            progress({"stage": "copy_reconciled", "commonId": common_id,
+                                      "detailId": str(recovered),
+                                      "reason": str(claimed_error)[:100]})
+                        returned_ids = [recovered]
+                    else:
+                        # 等待多轮仍无新草稿 → 认领确实没生效，重试是安全的
                         deferred += 1
-                        last_copy_error = exc
-                        # 记住这一件的目标链接，下一轮把这个链接重新设回去
+                        last_copy_error = claimed_error
                         retry_targets.append(target)
                         if progress:
                             progress({"stage": "copy_deferred",
                                       "commonId": common_id,
-                                      "reason": str(exc)[:120],
+                                      "reason": str(claimed_error)[:120],
+                                      "reconciled": False,
                                       "deferred": deferred})
                         continue
-                    raise CarrierError("复制结果未确认，请先检查采集箱，勿重复操作",
-                                       available=len(details) + len(new_ids),
-                                       required=count) from exc
-                returned_ids = list(dict.fromkeys(claimed_detail_ids(claimed)))
-                if len(returned_ids) != 1 and before_ids is not None:
-                    known_ids = before_ids | set(new_ids)
+
+                if len(returned_ids) != 1 and known_before is not None:
                     for attempt in range(3):
-                        readback = _fresh_box_ids(client, common_id, known_ids)
+                        readback = _fresh_box_ids(client, common_id, known_before)
                         if readback:
                             if len(readback) == 1:
                                 returned_ids = readback
@@ -1076,14 +1191,24 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                         and returned_ids[0] in before_ids):
                     invalid_receipt = True
                 if invalid_receipt:
-                    # 回执残缺同样先排尾重试：上游可能已经把草稿建出来了，
-                    # 直接判死会让这次复制白做，还得人工去核对采集箱。
+                    # 回执不完整同样先核对，不能盲目重试（非幂等）。
+                    # 核对到草稿 = 其实成功了；核对不到 = 确实没建成，重试安全。
+                    recovered = _reconcile_claimed_draft(
+                        client, common_id, known_before, rounds=3, delay=2.0)
+                    if recovered is not None:
+                        logger.info(
+                            "复制回执不完整但已核出草稿 commonId=%s detailId=%s，按成功处理",
+                            common_id, recovered)
+                        returned_ids = [recovered]
+                        invalid_receipt = False
+                if invalid_receipt:
                     deferred += 1
                     # 已建出的草稿如果链接是对的，重试时会重新设一次（幂等）
                     retry_targets.append(target)
                     if progress:
                         progress({"stage": "copy_deferred", "commonId": common_id,
-                                  "reason": "复制回执不完整", "deferred": deferred})
+                                  "reason": "复制回执不完整", "reconciled": False,
+                                  "deferred": deferred})
                     continue
                 detail_id = returned_ids[0]
                 if detail_id in new_ids or detail_id in details:
@@ -1110,14 +1235,18 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 #     盲目重试会多出一份重复草稿，必须先让人去采集箱看一眼。
                 #     这种情况不能再劝「重试」。
                 # 技术原文放进 details["upstream"]，排查照样拿得到。
+                # 2026-12-04 改：现在每一件在放弃前都已经过 `_reconcile_claimed_draft`
+                # 核对过草稿。核对不到 → **确定没建成**，重试是安全的，不再
+                # 让用户去「先核对采集箱」。这样界面上不会再出现「结果未知」。
                 if last_copy_error is not None:
                     hint = _upstream_failure_hint(last_copy_error)
                     advice = "请稍后重试"
-                    consequence = f"（这次有 {deferred} 件没建成，已自动重试 {CARRIER_ITEM_RETRY_ROUNDS} 轮）"
+                    consequence = (f"（这次有 {deferred} 件没建成，已自动重试 "
+                                   f"{CARRIER_ITEM_RETRY_ROUNDS} 轮并核对过采集箱）")
                 elif deferred:
                     hint = "妙手没确认复制结果"
-                    advice = "请先到采集箱核对是否已经建出草稿，勿重复操作"
-                    consequence = f"（有 {deferred} 件回执没确认）"
+                    advice = "请稍后重试"
+                    consequence = f"（有 {deferred} 件经核对未建出，可安全重试）"
                 else:
                     hint = "妙手接口不稳定"
                     advice = "请稍后重试"

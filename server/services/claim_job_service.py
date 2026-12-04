@@ -433,10 +433,20 @@ def run(batch_id: str) -> None:
                 #   · elapsed       —— 本组已用多少秒（判断是不是吊死了）
                 # 现场那次两个批次卡在 0/67、0/100 十几分钟，界面上只有一句
                 # 「正在批量复制采集箱载体」，分不清是慢还是死了。
+                # 2026-12-03 补：漏了 link / error / reason 就会「界面上什么都看不到」。
+                #
+                # 现场：账号 18 的妙手应用被禁用，每次认领一件都立刻失败，
+                # progress 里只有 created=0 / elapsed=0，界面停在 0 进度，
+                # 负责人只能反复重试。真正的错误在 `error` / `reason` 字段里，
+                # 但白名单没放行，写库时被丢掉了。
+                #
+                # 放行这三个字段后，界面能直接显示「第 N 次尝试失败：<原因>」。
                 _progress.update({key: value for key, value in event.items()
                                   if key in {"stage", "processed", "verified", "saved", "failed",
                                              "warehouseId", "created", "detailId",
-                                             "built", "need", "attempt", "rounds", "elapsed"}})
+                                             "built", "need", "attempt", "rounds", "elapsed",
+                                             "link", "error", "reason", "commonId",
+                                             "copies", "sourceIndex", "deferred"}})
                 progress_db = SessionLocal()
                 try:
                     current = progress_db.get(Batch, batch_id)

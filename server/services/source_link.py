@@ -40,6 +40,7 @@ import logging
 import re
 import time
 from collections.abc import Iterable, Mapping
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -323,6 +324,136 @@ COMMON_BOX_STOCK_CAP = 99999
 # 缺货源对齐，不该让整件认领失败。
 COMMON_BOX_ATTR_VALUE_MAX = 255
 
+# 上游对 `editCommonCollectBoxDetail.imgUrls` 的硬上限（2026-12-03 实测）。
+#
+# 现场（负责人：「为什么会报错，这些报错的全部修好」）：
+#
+#     写入货源链接失败：妙手接口失败 [fail]：
+#     editCommonCollectBoxDetail.imgUrls 数组元素个数不能超过15个
+#
+# 一天报了 **3703 次**，平均每件商品撞 15 次，认领一件就要 6 秒以上，
+# 界面上进度一直是 0。
+#
+# 扫 50 个公共箱载体，**27 个（54%）超限**：
+#     (4137753973, imgUrls=10, notes里29张图)
+#     (4137744789, imgUrls=27, notes里16张图)
+#     (4137236100, imgUrls=18, notes里23张图)
+#
+# 注意第一例：imgUrls 只有 10 张没超，但 notes 里的 29 张图也被上游
+# 一起算进这个上限。所以**两个位置要一起管**。
+COMMON_BOX_IMAGE_MAX = 15
+
+# 上游对 `weight` 的精度上限：小数位不能超过 2 位。
+# 2026-12-03 实测一天 100 次「editCommonCollectBoxDetail.weight
+# 小数位数不能超过2位」，50 个载体里 8 个脏值（0.185 这种）。
+COMMON_BOX_WEIGHT_DECIMALS = 2
+
+# `notes` 是详情 HTML，里面每个 `<img ...>` 都占一个图片名额。
+# 用非贪婪匹配到 `>`，不跨越标签边界。
+_NOTES_IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+
+
+def _clamp_image_urls(edit: dict[str, Any]) -> int:
+    """把 imgUrls 压到 15 张以内，返回砍掉的张数。
+
+    为什么要砍而不是拒绝：这些载体是**以前采集的**，图片多是因为当年
+    详情图被塞进主图位。我们只想改 `sourceList`（货源链接），但 edit 是
+    整份回写、上游整份校验，老脏数据把新写入一起拦死了。
+
+    保留前 15 张（顺序有意义：首图是封面），后面的丢掉。丢的是载体副本的
+    主图位，商品本身在成品仓库里的图不受影响。
+    """
+    urls = edit.get("imgUrls")
+    if not isinstance(urls, list) or len(urls) <= COMMON_BOX_IMAGE_MAX:
+        return 0
+    dropped = len(urls) - COMMON_BOX_IMAGE_MAX
+    edit["imgUrls"] = urls[:COMMON_BOX_IMAGE_MAX]
+    return dropped
+
+
+def _clamp_notes_images(edit: dict[str, Any]) -> int:
+    """把 notes 里的 `<img>` 压到 15 张以内，返回砍掉的张数。
+
+    `notes` 是详情 HTML。上游把里面的图**也**计入 imgUrls 那个 15 张上限
+    （实测：imgUrls=10 + notes=29 张 → 报「不能超过15个」）。
+
+    只删多出来的 `<img>` 标签，标签之外的文案原样保留 —— 整段丢掉会变成
+    另一种事故（描述页变空白）。
+    """
+    notes = edit.get("notes")
+    if not isinstance(notes, str) or not notes:
+        return 0
+    tags = list(_NOTES_IMG_TAG.finditer(notes))
+    if len(tags) <= COMMON_BOX_IMAGE_MAX:
+        return 0
+    dropped = len(tags) - COMMON_BOX_IMAGE_MAX
+    # 从后往前删，避免前面的位移影响后面的位置
+    for match in reversed(tags[COMMON_BOX_IMAGE_MAX:]):
+        notes = notes[:match.start()] + notes[match.end():]
+    edit["notes"] = notes
+    return dropped
+
+
+def _clamp_weight(edit: dict[str, Any]) -> bool:
+    """把 weight 的小数位夹到 2 位，返回是否改动。
+
+    `0.185` → `0.19`。
+
+    用 Decimal + ROUND_HALF_UP 而不是 float 的 `f"{x:.2f}"`：
+    float 是二进制浮点，0.185 存的是 0.18499999...，直接格式化会得到
+    0.18（银行家舍入 + 表示误差），重量会系统性偏轻。称重类数据宁可
+    四舍五入到 0.19，也不能让每件都少算。
+    """
+    weight = edit.get("weight")
+    if not isinstance(weight, (int, float)) or isinstance(weight, bool):
+        return False
+    raw = Decimal(str(weight))
+    quantum = Decimal(1).scaleb(-COMMON_BOX_WEIGHT_DECIMALS)
+    rounded = raw.quantize(quantum, rounding=ROUND_HALF_UP)
+    if rounded == raw:
+        return False
+    edit["weight"] = float(rounded)
+    return True
+
+
+def sanitize_common_box_edit(edit: dict[str, Any], *,
+                             common_detail_id: Any = None) -> dict[str, int]:
+    """把整份 `editCommonCollectBoxDetail` 收敛到上游能接受的范围。
+
+    ## 为什么需要这个函数（2026-12-03）
+
+    负责人：「为什么会报错，这些报错的全部修好」。
+
+    一天之内三类校验错误：
+
+        3703 次  imgUrls 数组元素个数不能超过15个
+         102 次  sourceAttrs[21].value 长度不能超过255个字符
+         100 次  weight 小数位数不能超过2位
+
+    它们**都不是**我们这条链路产生的数据问题 —— 载体是以前采集进来的老
+    脏数据。但我们改货源链接是「整份回写」，上游会把整份都校验一遍，
+    于是老数据把新写入一起拦死，每件商品重试十几轮，认领慢到像卡死。
+
+    之前只有 `_clamp_attr_values` 管了规格值，另外三类没人管。现在统一在
+    这里收口，**任何回写公共箱的路径都必须先过这个函数**。
+
+    返回各类改动的统计（用于日志），不抛异常 —— 收敛失败也要让调用方
+    带着原始错误往上走，而不是在这里吞掉。
+    """
+    stats = {
+        "imgUrls": _clamp_image_urls(edit),
+        "notes": _clamp_notes_images(edit),
+        "attrs": _clamp_attr_values(edit),
+        "weight": 1 if _clamp_weight(edit) else 0,
+    }
+    if any(stats.values()):
+        logger.warning(
+            "公共箱 %s 载体字段超限已收敛：imgUrls砍%d张 notes砍%d张 "
+            "超长规格%d处 weight修正%d处",
+            common_detail_id, stats["imgUrls"], stats["notes"],
+            stats["attrs"], stats["weight"])
+    return stats
+
 
 def _clamp_attr_values(edit: dict[str, Any]) -> int:
     """把 sourceAttrs / skuMap 里超长的规格值夹到上游上限，返回夹住条数。
@@ -436,13 +567,13 @@ def override_common_box_source(client: Any, common_detail_id: int | str,
                 stock = entry.get("stock")
                 if isinstance(stock, (int, float)) and stock > COMMON_BOX_STOCK_CAP:
                     entry["stock"] = COMMON_BOX_STOCK_CAP
-        # 老载体的超长规格值必须一起夹住，否则整份回写会被上游拒绝，
-        # 我们明明只改 sourceList 却连带写不进去（2026-11-30，102 次）。
-        clamped = _clamp_attr_values(template)
-        if clamped:
-            logger.warning(
-                "公共箱 %s 有 %d 处规格值超过 %d 字符，已截断后写入",
-                common_detail_id, clamped, COMMON_BOX_ATTR_VALUE_MAX)
+        # 老载体的脏值必须一起收敛，否则整份回写会被上游拒绝，
+        # 我们明明只改 sourceList 却连带写不进去。
+        #
+        # 2026-12-03：原来这里只夹了规格值，图片数量 / notes 图片 /
+        # weight 精度三类没人管，一天撞 3703 + 102 + 100 次把认领拖成
+        # 6 秒一件、进度不动。现在统一走 sanitize_common_box_edit。
+        sanitize_common_box_edit(template, common_detail_id=common_detail_id)
         fresh["cid"] = int(common_detail_id)
         fresh["edit"] = template
         fresh["oss"] = oss_md5
@@ -465,9 +596,9 @@ def override_common_box_source(client: Any, common_detail_id: int | str,
     # sourceMataInfo.oriItemNum 要与 sourceItemId 一致，否则上游认为货源没对齐
     if isinstance(body_edit.get("sourceMataInfo"), dict) and wanted_offer:
         body_edit["sourceMataInfo"]["oriItemNum"] = wanted_offer
-    # 链式 edit 时 template 来自上一次的 body_edit，理论上已经夹过了；
-    # 这里再夹一次是幂等的，防止调用方自己塞了超长值进来。
-    _clamp_attr_values(body_edit)
+    # 链式 edit 时 template 来自上一次的 body_edit，理论上已经收敛过了；
+    # 这里再来一次是幂等的，防止调用方自己塞了超限值进来。
+    sanitize_common_box_edit(body_edit, common_detail_id=common_detail_id)
 
     try:
         response = client.edit_common_box_detail({

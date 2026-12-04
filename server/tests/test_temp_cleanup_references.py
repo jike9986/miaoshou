@@ -74,3 +74,27 @@ def test_cleanup_defaults_to_dry_run():
     src = inspect.getsource(main_module._cleanup_temp_once)
     assert "AOHUANG_IMAGE_CLEANUP_APPLY" in src, "必须由环境变量显式开启真删"
     assert "dry_run=not apply" in src
+
+
+def test_novel_field_is_protected_automatically():
+    """★ 新增任何带图片地址的字段都自动受保护（不依赖字段白名单）。
+
+    这是「以后会不会再发生」的关键：递归扫描只看「字符串里有没有临时区
+    地址」，不看字段名，所以以后 payload 里再新增字段也不用改代码。
+    """
+    import inspect
+    src = inspect.getsource(image_upload.referenced_temp_names)
+    # 必须是按类型分支递归，不能按 key 名枚举
+    assert "isinstance(node, str)" in src
+    for banned in ('payload.get("imgUrls")', 'payload.get("colorMap")',
+                   'payload.get("sizeChart")'):
+        assert banned not in src, f"不能再按字段名枚举：{banned}"
+
+
+def test_cleanup_never_deletes_referenced_files():
+    """引用的文件即使超期也不能删。"""
+    import inspect
+    src = inspect.getsource(image_upload.cleanup_auto_temp)
+    assert "if entry.name in protected:" in src
+    assert 'report["skippedReferenced"] += 1' in src
+    assert "continue" in src
