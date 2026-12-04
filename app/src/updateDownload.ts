@@ -113,6 +113,48 @@ export function segmentLength(segment: Segment): number {
   return segment.end - segment.start + 1;
 }
 
+/**
+ * 下载进度累加器。
+ *
+ * ## 为什么单独抽出来（2026-12-04）
+ *
+ * 负责人：「下载更新怎么一直是0」。
+ *
+ * 分段下载原来把**整段收完**才上报一次字节数（`end` 事件的回调里），
+ * 而 71MB 按 6 路切成约 12MB 一段 —— 第一段收完之前进度一直是 0，
+ * 网络慢能停好几分钟，看起来就是卡死。
+ *
+ * 现在改成「收到一块就累加一次」，这个函数就是那份累加逻辑，
+ * 抽出来是为了能单测：进度必须随字节线性增长，不能等到段末才跳。
+ *
+ * @param total     文件总字节数（0 表示未知，按已收字节当分母）
+ * @param onProgress 回调，按 `stepBytes` 节流（太频繁会拖慢渲染）
+ * @param stepBytes 至少每多少字节报一次，默认 512KB
+ */
+export function createProgressReporter(
+  total: number,
+  onProgress?: (progress: { received: number; total: number; percent: number }) => void,
+  stepBytes = 512 * 1024,
+): (count: number) => void {
+  let received = 0;
+  let lastReport = 0;
+  return (count: number): void => {
+    if (!Number.isFinite(count) || count <= 0) return;
+    received += count;
+    if (!onProgress) return;
+    if (received - lastReport < stepBytes && received !== total) return;
+    lastReport = received;
+    const denominator = total > 0 ? total : received;
+    onProgress({
+      received,
+      total,
+      percent: denominator > 0
+        ? Math.min(100, Math.round((received / denominator) * 100))
+        : 0,
+    });
+  };
+}
+
 /** 校验切片规划是否自洽（供测试和运行时断言用）。 */
 export function segmentsCoverExactly(segments: Segment[], total: number): boolean {
   if (segments.length === 0) return false;

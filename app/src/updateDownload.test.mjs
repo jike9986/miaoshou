@@ -20,6 +20,7 @@ import {
   ALLOWED_HOSTS,
   DOWNLOAD_CONCURRENCY,
   MIN_SEGMENT_BYTES,
+  createProgressReporter,
   planSegments,
   rangeHeader,
   segmentLength,
@@ -274,4 +275,60 @@ test("omits /D= when the install dir is unknown", () => {
   for (const dir of [undefined, "", "   "]) {
     assert.deepEqual(installerArguments(dir), [...NSIS_SILENT_FLAGS], String(dir));
   }
+});
+
+/**
+ * 下载进度必须随字节**持续增长**，不能等整段收完才跳（2026-12-04）。
+ *
+ * 负责人：「下载更新怎么一直是0」。
+ *
+ * 分段下载原来把整段收完才上报一次字节数，而 71MB 按 6 路切成约 12MB
+ * 一段 —— 第一段收完之前进度一直是 0，网络慢能停好几分钟。
+ * 下面钉住三件事：
+ *   1. 每块数据都要累加（不是段末才加）
+ *   2. 百分比随字节线性增长
+ *   3. 节流只影响"什么时候报"，不影响累加的总数
+ */
+test("进度随每块数据累加，不是等到段末", () => {
+  const seen = [];
+  const report = createProgressReporter(1000, (p) => seen.push(p.percent), 100);
+  // 模拟 10 块、每块 100 字节：应该看到 10%、20% … 而不是最后才 100%
+  for (let i = 0; i < 10; i += 1) report(100);
+  assert.deepEqual(seen, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+});
+
+test("第一块数据就要产生进度，不能等到段末", () => {
+  const seen = [];
+  const total = 12 * 1024 * 1024;           // 一段的真实大小
+  const report = createProgressReporter(total, (p) => seen.push(p), 512 * 1024);
+  report(1024 * 1024);                      // 只收到 1MB（整段才 12MB）
+  assert.equal(seen.length, 1, "收到 1MB 就该报一次，不能等整段收完");
+  assert.equal(seen[0].received, 1024 * 1024);
+  assert.ok(seen[0].percent > 0 && seen[0].percent < 100);
+});
+
+test("节流不丢字节：累计收到的字节数始终准确", () => {
+  let last = null;
+  const report = createProgressReporter(1000, (p) => { last = p; }, 10 * 1000);
+  // 步长比总量还大 → 只在最后一块（正好等于 total）报一次
+  for (let i = 0; i < 10; i += 1) report(100);
+  assert.equal(last.received, 1000);
+  assert.equal(last.percent, 100);
+});
+
+test("total 未知时用已收字节当分母，进度不炸", () => {
+  const seen = [];
+  const report = createProgressReporter(0, (p) => seen.push(p.percent), 1);
+  report(500);
+  report(500);
+  assert.deepEqual(seen, [100, 100], "未知总量时不能算出 >100 或 NaN");
+});
+
+test("非法字节数不计入", () => {
+  const seen = [];
+  const report = createProgressReporter(1000, (p) => seen.push(p.received), 1);
+  report(0);
+  report(-5);
+  report(Number.NaN);
+  assert.deepEqual(seen, [], "0/负数/NaN 不该产生进度回调");
 });

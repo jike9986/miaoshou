@@ -26,6 +26,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { app, BrowserWindow, net } from "electron";
 import {
   ALLOWED_HOSTS,
+  createProgressReporter,
   encodePowerShellCommand,
   installPowerShellScript,
   installerArguments,
@@ -120,7 +121,20 @@ async function fetchSegment(
       // 一片最大 20MB 上下（74MB/4），缓冲在内存里完全没问题，
       // 而且一次性定位写更不容易出错。
       const chunks: Buffer[] = [];
-      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+        // 进度**必须在这里报**，不能等整段收完（2026-12-04）。
+        //
+        // 负责人：「下载更新怎么一直是0」。
+        //
+        // 原来的写法只在 `end` 里报一次 `onBytes(buffer.length)`，而
+        // 71MB 按 6 路并发切成约 12MB 一段 —— 第一段收完之前进度一直是
+        // **0**，网络慢的时候能停好几分钟，看起来就是卡死不走了。
+        //
+        // 计数和落盘解耦：这里只累加已收到的字节数（进度条立刻动起来），
+        // 真正写盘仍然等整段收完再做（原因见下面的注释）。
+        onBytes(chunk.length);
+      });
       response.on("end", () => {
         const buffer = Buffer.concat(chunks);
         const expected = segmentLength(segment);
@@ -136,10 +150,8 @@ async function fetchSegment(
           return;
         }
         void file.write(buffer, 0, buffer.length, segment.start).then(
-          () => {
-            onBytes(buffer.length);
-            resolve();
-          },
+          // 字节数已经在 data 里计过，这里不要再加一遍，否则进度会翻倍
+          () => resolve(),
           (error: Error) => reject(error),
         );
       });
@@ -164,22 +176,11 @@ async function downloadBySegments(
     // 预置到总长度：最后一段可能因为服务端少给几字节而留下空洞
     await file.truncate(total);
 
-    let received = 0;
-    let lastReport = 0;
-    const reportBytes = (count: number): void => {
-      received += count;
-      // 进度回调太频繁会拖慢渲染；每 512KB 报一次足够
-      if (onProgress && received - lastReport >= 512 * 1024) {
-        lastReport = received;
-        onProgress({
-          received,
-          total,
-          percent: total > 0
-            ? Math.min(100, Math.round((received / total) * 100))
-            : 0,
-        });
-      }
-    };
+    // 进度累加统一走 createProgressReporter：
+    // 收到一块就累加一次，**不再**等整段收完才报（2026-12-04）。
+    // 原来 71MB 分 6 段时，第一段 12MB 收完之前进度一直是 0，
+    // 负责人看到的就是「下载更新怎么一直是0」。
+    const reportBytes = createProgressReporter(total, onProgress);
 
     const handle = file;
     await Promise.all(
@@ -214,8 +215,9 @@ async function downloadSingleStream(
   onProgress?: (progress: DownloadProgress) => void,
 ): Promise<{ ok: true; sha256: string } | { ok: false; error: string }> {
   try {
-    let received = 0;
     const hash = createHash("sha256");
+    // 与分段下载共用同一份累加逻辑（节流步长也一样）
+    const reportBytes = createProgressReporter(total, onProgress);
     await new Promise<void>((resolve, reject) => {
       const request = net.request({ url, redirect: "follow" });
       request.setHeader("User-Agent", DOWNLOAD_USER_AGENT);
@@ -226,19 +228,9 @@ async function downloadSingleStream(
         }
         const out = createWriteStream(partialPath);
         response.on("data", (chunk: Buffer) => {
-          received += chunk.length;
           hash.update(chunk);
           out.write(chunk);
-          if (onProgress) {
-            const denominator = total > 0 ? total : received;
-            onProgress({
-              received,
-              total,
-              percent: denominator > 0
-                ? Math.min(100, Math.round((received / denominator) * 100))
-                : 0,
-            });
-          }
+          reportBytes(chunk.length);
         });
         response.on("end", () => out.end(() => resolve()));
         response.on("error", (error: Error) => {
