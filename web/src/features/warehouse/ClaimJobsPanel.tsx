@@ -264,14 +264,21 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
             .map((row) => row.shopId || String(row.detailId).split(":")[0])
             .filter(Boolean),
         ));
-        const shopLabel = isPublishJob
-          ? `店铺 ${failedShopIds.length > 0 ? failedShopIds.join("、") : job.shopId}`
-          : `店铺 ${job.shopId}`;
+        // 显示「账号 / 店铺名」，只有数字对不上号（负责人 2026-12-04：
+        // 「这种都不知道是发到哪个账号的哪个店铺不能显示吗」）。
+        // 后端补了 accountName / shopNames；老后端没这两个字段时退回数字。
+        const namedShops = job.shopNames?.length
+          ? job.shopNames.join("、")
+          : job.shopId;
+        const shopLabel = isPublishJob && failedShopIds.length > 0
+          ? `店铺 ${failedShopIds.join("、")}`
+          : `店铺 ${namedShops}`;
+        const accountLabel = job.accountName || "";
         return (
           <Card key={job.id} className="p-4">
             <div className="flex flex-wrap items-center gap-3 text-sm">
               <Badge variant={job.status === "done" ? "success" : job.status === "failed" ? "danger" : job.status === "processing" ? "warning" : "info"}>{job.status === "failed" && succeeded > 0 ? "部分失败" : labels[job.status] ?? job.status}</Badge>
-              <span>{shopLabel}</span>
+              <span>{accountLabel ? `${accountLabel} / ` : ""}{shopLabel}</span>
               <span className="text-fg-muted">{formatDate(job.createdAt)}</span>
               <div className="ml-auto flex items-center gap-1">
                 {/* 单店重试：只重跑失败的店铺 / 失败的商品，已成功的一件都不碰。

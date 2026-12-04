@@ -53,7 +53,10 @@ def job_detail(batch_id: str, db: DbSession, operator: OperatorDep,
                accountId: str) -> dict[str, Any]:
     account = account_service.require_account(db, accountId)
     batch = claim_job_service.get(db, batch_id, account.id, operator=operator)
-    return {"batch": batch_service.serialize(batch),
+    payload = batch_service.serialize(batch)
+    # 明细页也要能看出是哪个账号、哪个店铺（只有数字对不上号）
+    claim_job_service._decorate_names(db, [payload])
+    return {"batch": payload,
             "items": [batch_service.serialize_item(row)
                       for row in batch_service.items_of(db, batch.id)]}
 

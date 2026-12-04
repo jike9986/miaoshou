@@ -1317,7 +1317,11 @@ export interface Batch {
   id: string;
   status: BatchStatus | string;
   accountId: string | null;
+  /** 妙手账号名（吴丽玲 / 梁静 …）。老后端没有这个字段，前端退回只显示店铺。 */
+  accountName?: string;
   shopId: string;
+  /** 店铺名列表，与 shopId 的逗号分项一一对应。查不到时后端退回原始数字。 */
+  shopNames?: string[];
   detailIds: string[];
   /** 指向 detailIds 里的下一条；失败不推进 */
   currentIndex: number;

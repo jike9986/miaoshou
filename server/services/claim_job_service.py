@@ -354,6 +354,41 @@ def get(db: Session, batch_id: str, account_id: int,
     return batch
 
 
+def _decorate_names(db: Session, items: list[dict[str, Any]]) -> None:
+    """给任务补上**账号名和店铺名**（2026-12-04）。
+
+    负责人：「这种都不知道是发到哪个账号的哪个店铺不能显示吗，
+    只显示店铺的数字看不出来」。
+
+    原来卡片上只有 `shopId=18776500` 这种妙手内部数字，人和店铺对不上号。
+    这里一次性查两张小表把名字补上，避免逐行查库：
+
+      · `accountName` —— 妙手账号名（吴丽玲 / 梁静 …）
+      · `shopNames`   —— 该账号下的店铺名列表
+
+    `Batch.shop_id` 可能是逗号分隔的多个店铺（发布任务会跨店），
+    所以按逗号拆开逐个解析。查不到就退回原始数字 —— 宁可用 id 也不能空着。
+    """
+    from models.account import Account
+    from models.shop import Shop
+
+    accounts = {str(row.id): (row.name or "") for row in db.query(Account).all()}
+    # (account_id, 妙手shop_id) → 店铺名。同一个妙手店铺 id 可能挂在
+    # 不同账号下（不同代理商），所以必须带 account_id 一起做键。
+    shops = {(str(row.account_id), str(row.shop_id)): (row.name or "")
+             for row in db.query(Shop).all()}
+    for item in items:
+        account_id = str(item.get("accountId") or "")
+        item["accountName"] = accounts.get(account_id, "")
+        names: list[str] = []
+        for raw in str(item.get("shopId") or "").split(","):
+            shop_id = raw.strip()
+            if not shop_id:
+                continue
+            names.append(shops.get((account_id, shop_id)) or shop_id)
+        item["shopNames"] = names
+
+
 def list_jobs(db: Session, account_id: int | None, limit: int,
               operator: Operator | None = None) -> dict[str, Any]:
     """任务台账。`account_id=None` 表示**看这个操作者的全部任务**。
@@ -386,7 +421,9 @@ def list_jobs(db: Session, account_id: int | None, limit: int,
         query = query.filter(Batch.operator_id == operator.id)
     rows = query.order_by(Batch.created_at.desc()).all()
     jobs = [row for row in rows if (row.settings or {}).get("kind") in VISIBLE_KINDS]
-    return {"items": [batch_service.serialize(row) for row in jobs[:limit]], "total": len(jobs)}
+    items = [batch_service.serialize(row) for row in jobs[:limit]]
+    _decorate_names(db, items)
+    return {"items": items, "total": len(jobs)}
 
 
 def recover_interrupted_on_startup() -> int:
