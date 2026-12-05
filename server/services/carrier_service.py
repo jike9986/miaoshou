@@ -357,7 +357,7 @@ def add_links(db: Session, urls: Iterable[str]) -> int:
         known.add(text)
         added += 1
     pool["links"] = links
-    setting_service.put(db, LINK_POOL_KEY, pool)
+    setting_service.put_isolated(LINK_POOL_KEY, pool, db=db)
     return added
 
 
@@ -381,7 +381,7 @@ def remove_links(db: Session, urls: Iterable[str]) -> int:
             if not (isinstance(item, Mapping) and str(item.get("url")) in wanted)]
     removed = len(links) - len(kept)
     pool["links"] = kept
-    setting_service.put(db, LINK_POOL_KEY, pool)
+    setting_service.put_isolated(LINK_POOL_KEY, pool, db=db)
     return removed
 
 
@@ -471,7 +471,7 @@ def _attach_titles(db: Session, titles: Mapping[str, str]) -> None:
             changed = True
     if changed:
         pool["links"] = links
-        setting_service.put(db, LINK_POOL_KEY, pool)
+        setting_service.put_isolated(LINK_POOL_KEY, pool, db=db)
 
 
 def take_link(db: Session) -> dict[str, Any] | None:
@@ -482,26 +482,38 @@ def take_link(db: Session) -> dict[str, Any] | None:
     pick the same one; mark_success clears the provisional failure count」。
     不这样做，两次并发采集会取到同一条链接。
     """
-    pool = _pool(db)
-    links = pool.get("links") if isinstance(pool.get("links"), list) else []
-    usable = [item for item in links
-              if isinstance(item, Mapping) and int(item.get("failed") or 0) < MAX_FAILURES]
-    if not usable:
-        return None
-    usable.sort(key=lambda item: (int(item.get("failed") or 0),
-                                  item.get("usedAt") or 0))
-    chosen_url = str(usable[0].get("url") or "")
-    chosen: dict[str, Any] | None = None
-    for item in links:
-        if isinstance(item, dict) and str(item.get("url")) == chosen_url:
-            item["usedAt"] = time.time()
-            item["failed"] = int(item.get("failed") or 0) + 1
-            chosen = dict(item)
-            break
-    if chosen is not None:
-        pool["links"] = links
-        setting_service.put(db, LINK_POOL_KEY, pool)
-    return chosen
+    # 读-改-写在**同一条行锁事务**里完成（2026-12-05）。
+    # 原来是「主会话读 → 主会话写」，而主会话横跨上游 HTTP，
+    # 于是 settings 单行表的行锁被上游的响应时间绑架，把别的任务全堵住。
+    # 换成独立短事务 + SELECT FOR UPDATE：锁只覆盖这一条读改写，
+    # 同时保证两次并发采集不会取到同一条链接。
+    def _take(pool: Any) -> Any:
+        data = pool if isinstance(pool, dict) else {}
+        links = data.get("links") if isinstance(data.get("links"), list) else []
+        usable = [item for item in links
+                  if isinstance(item, Mapping)
+                  and int(item.get("failed") or 0) < MAX_FAILURES]
+        if not usable:
+            return None
+        usable.sort(key=lambda item: (int(item.get("failed") or 0),
+                                      item.get("usedAt") or 0))
+        chosen_url = str(usable[0].get("url") or "")
+        picked: dict[str, Any] | None = None
+        for item in links:
+            if isinstance(item, dict) and str(item.get("url")) == chosen_url:
+                item["usedAt"] = time.time()
+                item["failed"] = int(item.get("failed") or 0) + 1
+                picked = dict(item)
+                break
+        if picked is None:
+            return None
+        data["links"] = links
+        _take.picked = picked  # type: ignore[attr-defined]
+        return data
+
+    _take.picked = None  # type: ignore[attr-defined]
+    setting_service.mutate_isolated(LINK_POOL_KEY, _take, db=db)
+    return _take.picked  # type: ignore[attr-defined]
 
 
 def mark(db: Session, url: str, *, ok: bool) -> None:
@@ -511,19 +523,27 @@ def mark(db: Session, url: str, *, ok: bool) -> None:
     carrier is healthy again」）。不归零的话，take_link 预留的那次失败会一直
     累着，好链接用几次就被判死。失败则直接置满上限，立刻退出轮换。
     """
-    pool = _pool(db)
-    links = pool.get("links") if isinstance(pool.get("links"), list) else []
-    for item in links:
-        if isinstance(item, dict) and str(item.get("url")) == str(url):
-            if ok:
-                item["failed"] = 0
-                item["ok"] = int(item.get("ok") or 0) + 1
-                item["usedAt"] = time.time()
-            else:
-                item["failed"] = MAX_FAILURES
-                item["usedAt"] = time.time()
-    pool["links"] = links
-    setting_service.put(db, LINK_POOL_KEY, pool)
+    # 同样是读-改-写，走独立短事务 + 行锁（2026-12-05，理由见 take_link）
+    def _mark(pool: Any) -> Any:
+        data = pool if isinstance(pool, dict) else {}
+        links = data.get("links") if isinstance(data.get("links"), list) else []
+        hit = False
+        for item in links:
+            if isinstance(item, dict) and str(item.get("url")) == str(url):
+                if ok:
+                    item["failed"] = 0
+                    item["ok"] = int(item.get("ok") or 0) + 1
+                    item["usedAt"] = time.time()
+                else:
+                    item["failed"] = MAX_FAILURES
+                    item["usedAt"] = time.time()
+                hit = True
+        if not hit:
+            return None
+        data["links"] = links
+        return data
+
+    setting_service.mutate_isolated(LINK_POOL_KEY, _mark, db=db)
 
 
 # --- 公共采集箱 -----------------------------------------------------------

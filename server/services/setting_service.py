@@ -1,7 +1,8 @@
 """settings 表的读写封装（点分键 + JSON 值）。"""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -17,6 +18,8 @@ from models.setting import (
     WORKFLOW_DEFAULTS_KEY,
     Setting,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def get(db: Session, key: str, default: Any = None) -> Any:
@@ -36,6 +39,156 @@ def put(db: Session, key: str, value: Any) -> Any:
         row.updated_at = now_ts()
     db.flush()
     return row.value
+
+
+def _put(db: Session, key: str, value: Any) -> Any:
+    """在调用方会话里写一个设置项（不 commit，由调用方提交）。"""
+    row = db.query(Setting).filter(Setting.key == key).one_or_none()
+    if row is None:
+        row = Setting(key=key, value=value, updated_at=now_ts())
+        db.add(row)
+    else:
+        row.value = value
+        row.updated_at = now_ts()
+    db.flush()
+    return row.value
+
+
+def put_isolated(key: str, value: Any, *, db: Session | None = None) -> bool:
+    """在**独立会话、独立短事务**里写一个设置项（2026-12-05）。
+
+    ## 为什么需要它（现场事故根因）
+
+    认领任务的主事务是横跨上游 HTTP 调用的：
+
+        claim_job_service.run            ← 开事务
+          publish_service.publish
+            carrier_service.harvest_from_payloads
+              carrier_service.add_links
+                setting_service.put(db, LINK_POOL_KEY, pool)   ← flush
+
+    `settings` 是**单行 id=1 的全局键值表**，任何一次 `put()` 的 flush
+    都会 UPDATE 这一行并持有行锁，直到**主事务提交**才释放。而主事务要等
+    妙手接口返回 —— 上游慢多久，这把锁就捏多久。
+
+    现场实测（2026-12-05 12:17）：
+
+        pid=1668014  idle in transaction  1179s  ← 捏着 settings 行锁等 HTTP
+        pid=1670973  active wait=transactionid 177s  ← 第二个任务堵在同一个 UPDATE
+
+    后果：三个认领任务同时跑，只有一个能推进；另外两个连**进度都写不进去**
+    （进度也是 UPDATE，排在同一个锁后面），界面上永远 0%。负责人截图里
+    「又卡住了 / 进度是 0」就是这个。
+
+    ## 做法
+
+    货源池是附属数据，丢了顶多少回收几个链接，不值得让它握着全局行锁堵住
+    主业务。所以改成：自己开连接、自己 commit、马上结束 —— 拿锁的时间从
+    「上游多久」缩到「一条 UPDATE 多久」。
+
+    失败**不向上抛**：调用方（认领/发布主流程）不该因为附属数据写失败而中止。
+    返回 True/False 让调用方可以记日志。
+
+    `db` 传了就按方言判断：SQLite 走调用方会话（单写者，独立连接会
+    `database is locked`），PostgreSQL 才用隔离连接。
+    """
+    from db.session import SessionLocal  # 局部导入，避免模块级循环依赖
+
+    # SQLite 只允许一个写者，开独立连接会直接 `database is locked`
+    # （实测）。而 SQLite 本来就没这个病 —— 它是库级写锁，提交即放，
+    # 不存在「主事务横跨 HTTP 捏住行锁」把别人堵死的情况。
+    # 所以本地单机模式退回调用方会话，保持老行为；
+    # 只有 PostgreSQL（生产）才需要隔离连接解掉行锁绑定。
+    if db is not None and db.get_bind().dialect.name == "sqlite":
+        _put(db, key, value)
+        return True
+
+    session = None
+    try:
+        session = SessionLocal()
+        row = session.query(Setting).filter(Setting.key == key).one_or_none()
+        if row is None:
+            session.add(Setting(key=key, value=value, updated_at=now_ts()))
+        else:
+            row.value = value
+            row.updated_at = now_ts()
+        session.commit()
+        return True
+    except Exception:  # noqa: BLE001 - 附属数据失败不能拖垮主流程
+        if session is not None:
+            session.rollback()
+        logger.warning("Could not persist setting %s in isolated session", key,
+                       exc_info=True)
+        return False
+    finally:
+        if session is not None:
+            session.close()
+
+
+def mutate_isolated(key: str, mutator: Callable[[Any], Any], *,
+                    db: Session | None = None) -> Any:
+    """在独立短事务里做**读-改-写**，用行锁串行化（2026-12-05）。
+
+    ## 为什么不能直接套 `put_isolated`
+
+    `put_isolated` 是「调用方先读、再写回」。两个任务同时操作货源池时：
+
+        任务A 读 links=[1,2]        任务B 读 links=[1,2]
+        任务A 取走 1 → 写 [2]       任务B 取走 1 → 写 [2]
+                                   ↑ A 的取用根本没生效（丢失更新）
+
+    `take_link` / `mark_link_result` 就是这种读-改-写：取链接的同时记
+    usedAt、记失败数。丢了更新会让同一个货源被反复取用。
+
+    ## 做法
+
+    自己开连接 → `SELECT ... FOR UPDATE` 锁住这一行 → 在锁内读、改、提交。
+    锁的范围仍然只有这一条 UPDATE 的时间，与上游 HTTP 无关，所以不会再把
+    认领任务堵死（那才是原事故）。
+
+    `mutator` 收到当前值，返回新值；返回 `None` 表示不改（省一次写）。
+
+    `db` 传了且是 SQLite 时走调用方会话（单写者，开独立连接会锁库）。
+    """
+    from db.session import SessionLocal  # 局部导入，避免模块级循环依赖
+
+    if db is not None and db.get_bind().dialect.name == "sqlite":
+        row = db.query(Setting).filter(Setting.key == key).one_or_none()
+        current = row.value if row is not None else None
+        updated = mutator(current)
+        if updated is None:
+            return current
+        _put(db, key, updated)
+        return updated
+
+    session = None
+    try:
+        session = SessionLocal()
+        row = (session.query(Setting)
+               .filter(Setting.key == key)
+               .with_for_update()
+               .one_or_none())
+        current = row.value if row is not None and row.value is not None else None
+        updated = mutator(current)
+        if updated is None:
+            session.rollback()
+            return current
+        if row is None:
+            session.add(Setting(key=key, value=updated, updated_at=now_ts()))
+        else:
+            row.value = updated
+            row.updated_at = now_ts()
+        session.commit()
+        return updated
+    except Exception:  # noqa: BLE001 - 附属数据失败不能拖垮主流程
+        if session is not None:
+            session.rollback()
+        logger.warning("Could not mutate setting %s in isolated session", key,
+                       exc_info=True)
+        return None
+    finally:
+        if session is not None:
+            session.close()
 
 
 # --- 语义化读写 ------------------------------------------------------------
