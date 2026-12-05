@@ -164,3 +164,75 @@ assert "setting_service.put(db, LINK_POOL_KEY" not in source
 这次的真因完全不在那条线上 —— 是**自己数据库里的行锁**，妙手一点问题没有（`clm_1b3e01ea322d` 就一直在正常推进）。
 
 结论：下次说「保证」前必须先抓现场栈和锁，不能只顺着上一次的思路补。
+
+---
+
+# 同类问题排查（2026-12-05 第二轮）
+
+修完 `settings` 后必须回答一个问题：**还有什么地方是「写库拿锁 → 跨上游 HTTP → 才提交」**？
+
+逐个查了认领/发布链路上的 flush/commit 与 HTTP 调用顺序，又抓到 **2 处同源问题**：
+
+## 第 2 处：价格重算后横跨认领 HTTP
+
+`server/services/publish_service.py`（认领前）
+
+```python
+collect_box_service._reset_claim_prices_to_purchase(...)   # 改 products 行
+carrier_service.harvest_from_payloads(db, payloads)
+client.common_box_list(...)                                # ← HTTP
+carrier_service.harvest_from_common_box(db, box_rows_)
+db.flush()                                                 # ← 这里才落 products 行锁
+...
+collect_and_fill_carriers(...)                             # ← 又一段 HTTP（最慢）
+```
+
+`products` 行锁从 flush 一直持有到 `claim_job_service.run` 的最终 commit，
+中间横跨两段上游调用。别的任务碰到同一件商品就卡住。
+
+**修法**：价格重算后立刻 `db.commit()`，把锁缩到写库那一瞬间。
+
+## 第 3 处：认领结果写入后横跨后续 HTTP
+
+同一文件（认领结果落库处）原本：
+
+```python
+product.collected = state
+product.claimed = True
+product.claimed_shop_id = ...
+warehouse_service.bump_revision(product)
+db.flush()          # ← 行锁拿住
+elif same_shop:     # 后面还有 delete_collect_box 等上游调用
+```
+
+**修法**：这里改成 `db.commit()`。
+
+语义上为什么安全：`expire_on_commit=False`（见 `db/session.py:81`），
+提交不会让内存对象过期，后续读不用回查；后面若上游失败，失败信息由
+`_claim_chunk_outcome` 记到批次结果，不会因提前 commit 丢失——
+「商品已认领」是既成事实，先落它比挂着锁等更正确。
+
+## 已确认干净的地方
+
+| 位置 | 结论 |
+|---|---|
+| `carrier_service.py` 内部 | 无 flush/commit，写库都在调用方 |
+| `account_service.py:378` | 选账号，无上游调用夹在中间 |
+| `share_service.py:531` | 切共享模式，同上 |
+| `warehouse_service.py:1064` | 改自定义分类，同上 |
+| `claim_job_service.report()` | 独立会话 + 立即 commit，本来就不跨 HTTP |
+
+## 测试基线核对
+
+改完跑全量测试并和改动前比对：
+
+```
+改动前失败数: 36
+改动后失败数: 36     ← 完全一致，没有引入新失败
+```
+
+那 36 条是既有问题（`test_bulk_schedule_acceptance` / `test_automation_runs`
+等），与本次改动无关——用 `git stash` 前后各跑一遍确认过。
+
+`test_parity.py` 与 `test_automation_image_lifecycle.py` 的失败同样是改动前
+就存在的（同样用 stash 验证过），不是本次引入。

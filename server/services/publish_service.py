@@ -1357,6 +1357,12 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                         db.flush()
                 except Exception as exc:  # noqa: BLE001 - 补不到就让下面报缺料
                     logger.warning("认领前补链接池失败：%s", exc)
+                # 价格重算改的是 products 行 —— 必须在上游调用前提交（2026-12-05）。
+                #
+                # 不提交的话，这些行锁一直持有到 `collect_and_fill_carriers`
+                # （调妙手认领，最慢的一步）之后，别的任务碰到同一件商品就卡死。
+                # 与 settings 行锁事故同源：锁的存活时间不能由上游响应时间决定。
+                db.commit()
                 try:
                     if _claim_progress is not None:
                         def report_claim_progress(event: dict[str, Any]) -> None:
@@ -1512,7 +1518,20 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                     product.claimed_shop_id = str(target_shop_id)
                     # 认领也改了这一行，推版本号（理由同 _mark_published）
                     warehouse_service.bump_revision(product)
-            db.flush()
+            # 认领结果必须**立刻提交**，不能挂着行锁等后面的上游调用（2026-12-05）。
+            #
+            # 原来这里只有 `db.flush()`：products 的行锁一直持有到
+            # `claim_job_service.run` 最后那次 `db.commit()`，而中间横跨
+            # `collect_and_fill_carriers`（调妙手认领，最慢的一步）和
+            # `client.delete_collect_box`。
+            #
+            # 后果与 settings 行锁事故同源：上游慢多久，这些商品行就被锁多久。
+            # 另一个任务只要碰到同一件商品就卡死，界面上表现为进度不动。
+            #
+            # 提交后这些改动已经落库；后面若上游失败，失败信息由调用方的
+            # `_claim_chunk_outcome` 记到批次结果里，不会因为提前 commit 而丢失
+            # ——「商品已认领」比「批次记录」更事实，先落它是对的。
+            db.commit()
         elif same_shop:
             detail_ids = [int(entry["detailId"]) for entry in entries]
             published = [str(value) for value in detail_ids]
