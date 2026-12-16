@@ -37,6 +37,7 @@ from models.account import Account
 from models.automation_run import AutomationRun, AutomationRunItem
 from models.batch import Batch
 from models.category import Category
+from models.draft_mark import DraftMark
 from models.group import Group
 from models.image_job import ImageJob
 from models.product import Product
@@ -77,6 +78,17 @@ _MEMBER_PRIVATE_PAYLOAD_KEYS = {
 
 logger = logging.getLogger(__name__)
 
+# 商品正被另一个任务处理时，等多久再放弃（2026-12-05）。
+#
+# 一件商品正常处理 2~6 分钟（OCR 占 74%）。前端 300 秒超时后重试同一件时，
+# 锁往往还没释放 —— 立刻报「正在处理中」会让用户以为出错了。
+#
+# 步长 15 秒、上限 5 分钟：够等到前一轮结束；再久说明前一轮真的卡住了，
+# 那时报错是对的。注意每次重试之间要 rollback 把数据库连接还回池子，
+# 否则等待本身会把连接池占干（2026-12-05 连接池耗尽事故的另一半原因）。
+AUTOMATION_LOCK_WAIT_STEP = 15
+AUTOMATION_LOCK_WAIT_SECONDS = 5 * 60
+
 
 def _redact_payload(value: Any, *, member_view: bool = False) -> Any:
     if isinstance(value, dict):
@@ -97,6 +109,13 @@ def _redact_payload(value: Any, *, member_view: bool = False) -> Any:
 
 
 # --- 序列化 ---------------------------------------------------------------
+def _category_display_name(name: str) -> str:
+    """类目展示名：含中文原样返回，纯英文的换成中文（2026-12-15「都要显示中文」）。"""
+    from services.product_service import category_cn_display
+
+    return category_cn_display(name)
+
+
 def serialize(product: Product, *, account_name: str = "",
               include_payload: bool = False, operator_name: str = "",
               claim: ProductClaim | None = None,
@@ -165,7 +184,11 @@ def serialize(product: Product, *, account_name: str = "",
         "purchaseCurrency": product.price_currency or "CNY",
         "cid": product.cid or "",
         "categoryId": str(product.category_id) if product.category_id else None,
-        "categoryName": product.category_name or "",
+        # 妙手有一批叶子的中文名本身就是英文（Inline & Roller Skating…）。
+        # 卡片右下角直接显示 product.category_name 就成了英文 ——
+        # 负责人 2026-12-15：「你这个都要显示中文啊」。展示前过中文映射表，
+        # 表在 product_service.CATEGORY_CN_DISPLAY（只改展示，不改库里的真值）。
+        "categoryName": _category_display_name(product.category_name),
         "groupId": str(product.group_id) if product.group_id else None,
         "group": product.group_name or "",
         "savedAt": product.saved_at,
@@ -1339,9 +1362,40 @@ def _verified_automation_product_ids(db: Session):
                 Product.deleted_at.is_(None),
                 Product.automation_result.is_(True),
                 Product.draft_verified_revision == Product.revision,
+                # ## 只拦「还在飞」的图片任务，不拦已经死掉的（2026-12-07）
+                #
+                # 原来这里判 `status != "ready"`，于是 `unknown` / `failed`
+                # 这两个**终态**也被当成「没跑完」，商品永远进不了成品仓库。
+                #
+                # 现场：69 件自动化结果全部卡死在这条上。实测 pid=723 有
+                # 3 个 `unknown`（消息「图片请求结果未知（RemoteProtocolError），
+                # 未自动重试」），`image_service.refresh()` 刷了还是 unknown
+                # —— 上游已经查不到那次请求的结果，这 3 张就是死了。
+                # 而 `admit_automation_results` 因此拒绝整件商品，
+                # 129 张里成了 126 张也进不去，等于**3 张死图冻死整件商品**。
+                #
+                # 这与项目既有的口径直接冲突：2026-11-26 已经定过
+                # 「单张失败不作废整件」（见 collect_box 的注释）。
+                # 图片那一侧不废整件，入库这一侧却废 —— 同一个原则两套做法。
+                #
+                # 现在只拦 `queued` / `submitted`（真正还在等结果）。
+                # 已死的 unknown/failed 放行：商品带着「N 张未完成」入库，
+                # 用户想让那几张重翻就单独重试，不该被冻住。
                 ~db.query(ImageJob.id).filter(
                     ImageJob.product_id == Product.id,
-                    ImageJob.status != "ready",
+                    ImageJob.status.in_(("queued", "submitted")),
+                ).exists(),
+                # 2026-12-16：**图片任务还没建**的空窗也要挡（现场 pid=1120
+                # detailId=3611899451）：文字处理完成后（draft_verified_revision
+                # == revision）到图片任务创建之间有约 60 秒，这 60 秒里
+                # 上面两条都成立 —— 商品会带着**未翻译的原图**出现在自动化结果里。
+                # 判据：同账号/详情的文字标记已 done、图片标记还没 done。
+                ~db.query(DraftMark.id).filter(
+                    DraftMark.account_id == Product.account_id,
+                    DraftMark.detail_id == Product.detail_id,
+                    DraftMark.shop_id == Product.shop_id,
+                    DraftMark.text_done.is_(True),
+                    DraftMark.image_done.is_(False),
                 ).exists(),
             ))
 
@@ -1503,13 +1557,29 @@ def admit_automation_results(db: Session, ids: Iterable[Any], *,
 
             report = image_upload.promote_payload_images(payload)
             moved = int(report.get("moved") or 0)
+            # ## 无论有没有搬动，都要把包装字段同步回 payload（2026-12-07）
+            #
+            # 原来这里写的是 `if moved:` —— 只有搬动过才同步 cover/images。
+            # 后果：`promote_to_product_zone` 一旦在本轮之前就把文件搬走了
+            # （重跑、或上一轮搬成功但没同步列），本轮 `moved == 0`，
+            # cover 永远停在旧地址。
+            #
+            # 现场：625 件成品里有 **75 件的 cover 列还指着 auto-temp**
+            # （文件早已在 products）。serialize 恰好优先用 images[0]，
+            # 所以界面没裂，但这列一旦被别处读取（导出、对账、后续修复脚本
+            # 的引用保护）就会指向不存在的文件 —— 属于必须清掉的数据不一致。
+            #
+            # 现在只要 payload 里有 imgUrls 就同步，与 moved 无关。
+            product.payload = payload
+            main = payload.get("imgUrls")
+            if isinstance(main, list) and main:
+                images_now = [str(u) for u in main if u]
+                if images_now:
+                    if product.images != images_now:
+                        product.images = images_now
+                    if str(product.cover or "") != images_now[0]:
+                        product.cover = images_now[0]
             if moved:
-                product.payload = payload
-                # 主图/封面/详情图 URL 可能变了，同步回包装字段
-                main = payload.get("imgUrls")
-                if isinstance(main, list) and main:
-                    product.images = [str(u) for u in main if u]
-                    product.cover = str(main[0])
                 promote_moved += 1
                 logger.info("加入成品仓库搬运图片 id=%s moved=%s", product.id, moved)
         except Exception as exc:  # noqa: BLE001 - 搬运失败不阻断入库
@@ -2001,7 +2071,7 @@ def batch_category(db: Session, *, ids: Iterable[Any], category_id: Any = None,
             "id": str(product.id),
             "cid": product.cid or "",
             "categoryId": str(product.category_id) if product.category_id else None,
-            "categoryName": product.category_name or "",
+            "categoryName": _category_display_name(product.category_name),
             "groupId": str(product.group_id) if product.group_id else None,
             "group": product.group_name or "",
         })
@@ -2550,7 +2620,19 @@ def _url_reachable(url: str, timeout: float = 5.0) -> bool:
 
 
 def _payload_image_urls(payload: Mapping[str, Any]) -> list[str]:
-    """列出 payload 里所有图片地址（主图 / 详情图 / SKU 图 / 尺码图）。"""
+    """列出 payload 里所有图片地址（主图 / 详情图 / SKU 图 / 尺码图 / 颜色图）。
+
+    ## 2026-12-07：补上 colorMap
+    #
+    # 这个函数供 `apply_image_results` 做「分区等价映射」用 ——
+    # 入库把图从 auto-temp 搬到 products，URL 变了，只能靠它的结果
+    # 把「payload 里的新地址」补进 replacements，否则译文写回全部失配。
+    #
+    # 漏了 colorMap 的直接后果：颜色图永远是原图（实测 pid=853 七个颜色全漏）。
+    # 同一个字段在 `referenced_temp_names`（2026-12-01）和
+    # `promote_payload_images`（同一天）也各漏过一次 —— 这是第三次，
+    # 三处现在都覆盖到了。
+    """
     urls: list[str] = []
     main = payload.get("imgUrls")
     if isinstance(main, list):
@@ -2563,6 +2645,21 @@ def _payload_image_urls(payload: Mapping[str, Any]) -> list[str]:
     chart = payload.get("sizeChart")
     if isinstance(chart, str) and chart:
         urls.append(chart)
+    color_map = payload.get("colorMap")
+    if isinstance(color_map, dict):
+        for entry in color_map.values():
+            if isinstance(entry, str) and entry:
+                urls.append(entry)
+            elif isinstance(entry, dict):
+                for field in ("imgUrl", "imageUrl"):
+                    v = entry.get(field)
+                    if isinstance(v, str) and v:
+                        urls.append(v)
+                multi = entry.get("imgUrls")
+                if isinstance(multi, list):
+                    urls.extend(str(u) for u in multi if isinstance(u, str))
+                elif isinstance(multi, str) and multi:
+                    urls.append(multi)
     return list(dict.fromkeys(urls))
 
 
@@ -2664,9 +2761,27 @@ def apply_image_results(db: Session, product: Product, payload: Any, *,
         sku_hits = sum(1 for source in sku_sources if source["url"] in replacements)
         props_after = (rewrite_sku_image_urls(props_before, sku_replacements)
                        if sku_hits else props_before)
+
+        # ## colorMap 也要换（2026-12-07）
+        #
+        # 负责人：「存的图片为什么是原图，不是应该存翻译图吗」。
+        #
+        # 上面三处（主图 / 详情图 / SKU 属性）换了，但 `colorMap` 没换 ——
+        # 而 `colorMap.<颜色>.imgUrl` 与 `.imgUrls` 才是**颜色圆点图/图集**
+        # 的真实来源，妙手编辑页选颜色时看到的就是它们。
+        #
+        # 实测 pid=853：imgUrls/notes/skuPropertyList 全是译文哈希名，
+        # 只有 colorMap 里 7 个颜色还挂着 `store-xxxx` 原图 ——
+        # 于是「整体看着是译文，颜色图还是原图」。
+        #
+        # 同一个字段 2026-12-01 已经在 `referenced_temp_names` 漏过一次
+        # （清理删掉 413 张在用图），`promote_payload_images` 也漏过一次。
+        # 这是第三次，所以这次把它并入 apply_image_results 的正规路径。
+        color_before = payload.get("colorMap")
+        color_after, color_hits = _replace_color_map(color_before, replacements)
     except Exception as exc:  # noqa: BLE001 - 回写失败不得影响入仓
         logger.warning("图片结果写回失败 product=%s type=%s", product_id, type(exc).__name__)
-        report.update({"replaced": 0, "main": 0, "detail": 0, "sku": 0,
+        report.update({"replaced": 0, "main": 0, "detail": 0, "sku": 0, "color": 0,
                        "error": f"图片结果写回失败（{type(exc).__name__}），本次按原图保存"})
         return report
 
@@ -2680,10 +2795,60 @@ def apply_image_results(db: Session, product: Product, payload: Any, *,
         payload["notes"] = pre_save_check.detail_images_only(detail_after)
     if sku_hits:
         payload["skuPropertyList"] = props_after
+    if color_hits:
+        payload["colorMap"] = color_after
 
-    report.update({"replaced": main_hits + detail_hits + sku_hits,
-                   "main": main_hits, "detail": detail_hits, "sku": sku_hits})
+    report.update({"replaced": main_hits + detail_hits + sku_hits + color_hits,
+                   "main": main_hits, "detail": detail_hits, "sku": sku_hits,
+                   "color": color_hits})
     return report
+
+
+def _replace_color_map(value: Any, replacements: dict[str, str]
+                       ) -> tuple[Any, int]:
+    """把 colorMap 里的图片地址换成译文地址（2026-12-07）。
+
+    colorMap 有两种形态：
+        {"红色": "https://…"}                       ← 直接是 URL 字符串
+        {"红色": {"imgUrl": "…", "imgUrls": ["…"]}}  ← 对象
+    两种都要处理，且返回命中次数给调用方累加。
+    """
+    if not isinstance(value, dict) or not replacements:
+        return value, 0
+    hits = 0
+    out: dict[str, Any] = {}
+    for name, entry in value.items():
+        if isinstance(entry, str):
+            new = replacements.get(entry)
+            if new:
+                hits += 1
+                out[name] = new
+            else:
+                out[name] = entry
+        elif isinstance(entry, dict):
+            copy = dict(entry)
+            for field in ("imgUrl", "imageUrl"):
+                cur = copy.get(field)
+                if isinstance(cur, str) and cur in replacements:
+                    copy[field] = replacements[cur]
+                    hits += 1
+            multi = copy.get("imgUrls")
+            if isinstance(multi, list):
+                new_list = []
+                for url in multi:
+                    if isinstance(url, str) and url in replacements:
+                        new_list.append(replacements[url])
+                        hits += 1
+                    else:
+                        new_list.append(url)
+                copy["imgUrls"] = new_list
+            elif isinstance(multi, str) and multi in replacements:
+                copy["imgUrls"] = replacements[multi]
+                hits += 1
+            out[name] = copy
+        else:
+            out[name] = entry
+    return out, hits
 
 
 def _remove_result_files(db: Session, product: Product) -> int:
@@ -3074,9 +3239,39 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         # turn a shared product or somebody else's private result into our own.
         from core.locks import hold_for_session
 
-        hold_for_session(
-            db, [f"automation-process:{account.id}:{key}"], blocking=False,
-            busy_message="该采集箱商品正在处理中，请稍后再试")
+        # ## 排队而不是立刻报错（2026-12-05）
+        #
+        # 原来 `blocking=False`：抢不到就抛「该采集箱商品正在处理中」。
+        # 现场 100 件批次里 25 条失败全是这个 —— 而它们根本不是并发冲突：
+        #
+        #   · 一件商品处理要 2~6 分钟（OCR 占 74%）
+        #   · 前端 300 秒超时后重试同一件
+        #   · 锁还没释放 → 立刻失败 → 用户看到「正在处理中」
+        #
+        # 真正的冲突（两个人同时点同一件）等一会儿就能成，不该直接判失败。
+        # 做法与认领任务一致（claim_job_service 的 BUSY 等待）：
+        # 只等 `blocking=False` 抢不到时，退化成短轮询重试，不用 blocking=True。
+        #
+        # 为什么不用 blocking=True：那会把一个 HTTP 工作线程连同数据库连接
+        # 一起挂住好几分钟，正是连接池被占干的原因。这里用「放手 + 睡一会儿
+        # + 重新抢」的方式，睡眠期间不占数据库连接（调用方在每次重试前 rollback）。
+        _lock_key = f"automation-process:{account.id}:{key}"
+        _waited = 0.0
+        while True:
+            try:
+                hold_for_session(db, [_lock_key], blocking=False)
+                break
+            except Exception as exc:  # noqa: BLE001 - 只处理 BUSY，其余照抛
+                from core import errors as _errors
+
+                if str(getattr(exc, "code", "") or "") != _errors.CONFLICT_BUSY:
+                    raise
+                if _waited >= AUTOMATION_LOCK_WAIT_SECONDS:
+                    raise
+                # 结束当前事务，把数据库连接还回池子再睡
+                db.rollback()
+                time.sleep(AUTOMATION_LOCK_WAIT_STEP)
+                _waited += AUTOMATION_LOCK_WAIT_STEP
 
     # === 文字处理过没有（2026-11-27）===
     #
@@ -3633,6 +3828,13 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
     # 只报告不删等于把问题推给运营逐件手删；闸门已确认「剔完还有图」，
     # 这里按 index 从后往前删，避免前面的下标失效。
     dropped_images = _drop_main_images(payload, gate.get("removeIndexes") or [])
+    # 详情图违规图剔除（2026-12-08 新增）。
+    #
+    # 在此之前详情图的 OCR 结论只用来「决定翻不翻译」，判了 remove 的图
+    # 仍然留在 notes 里跟着上架。实测 id=466 有 2 张 ODM 厂家宣传图这样挂着。
+    # 这里把闸门给出的 removeUrls 从 notes HTML 里真正删掉。
+    dropped_detail = _drop_detail_images(
+        payload, (gate.get("detail") or {}).get("removeUrls") or [])
     # 主图去重 + 截到平台上限 9 张。
     # 采集回来的主图经常 15~20 张，以前靠 pre_save_check 报
     # 「main image count exceeds its configured limit」拦下来让人手删；
@@ -3751,6 +3953,27 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         # 只把译文字段写回，价格/重量/尺寸/图片/规格 id 一个字都不动：
         # translated_info 会把整块 info 换掉，直接赋值等于把前面几步全部作废。
         payload = merge_translated_fields(payload, translated, language=str(language or "ms"))
+        # ## 译文没生效就不许落库（2026-12-15）
+        #
+        # 负责人：「为什么标题还能是中文的」「？这就是你干的吗」。
+        #
+        # 现场商品 1092（detail 3606984775）：16:55 处理完，标题还是中文，
+        # 但 `text_done` 标记照样被写成 True（16:55:33）；16:57 再处理时
+        # 日志「文字已处理过，跳过中文清洗与翻译」→ 以后永远跳过翻译，
+        # 中文标题被一路保存进成品仓库。coverage 里明写着
+        # missingFields: ["title", ...]、complete: False，却没人看它。
+        #
+        # 根因：`pre_save_issues`（带 coverage 的那次校验）在翻译**之前**
+        # 就跑完了（那时 coverage 是空的），翻译之后算出来的 coverage
+        # 没有任何地方校验 —— 等于翻译结果没人验收。
+        #
+        # 修法：翻译后立刻校验标题。仍是中文 → 抛错，让这一件失败（用户能看到
+        # 「翻译未生效」，重试一次即可），绝不把没翻译的商品当成功存进去。
+        if _has_chinese(str(payload.get("title") or "")):
+            raise errors.unprocessable(
+                "翻译未生效：标题仍是中文，已停止保存，请重试这一件",
+                coverage=coverage,
+            )
         # 译文可能比原中文长很多，标题会重新超 255（2026-11-28）。
         #
         # 上面 `clean_title` 的截断作用在**中文原文**上；马来语/英语译完
@@ -3915,6 +4138,9 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         body["categoryMessage"] = category_message
     if dropped_images:
         body["droppedImages"] = dropped_images
+    # 详情图剔除数量一并返回，界面能显示「本次剔除 N 张详情图」
+    if dropped_detail:
+        body["droppedDetailImages"] = dropped_detail
     # 两阶段保存的核对摘要（老版 payloadReview）。预览（save=false）时把它交给
     # 运营核对，确认阶段带上 payloadHash 回来，服务端重算一次比对 —— 中间商品
     # 在上游被改过、或图片翻译晚到改了图，hash 就对不上，保存会被拒。
@@ -4283,6 +4509,47 @@ def rows_index(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     """OCR 行按 URL 建索引，供清洗函数查。"""
     return {str(row.get("url") or ""): dict(row) for row in rows
             if isinstance(row, Mapping) and row.get("url")}
+
+
+def _drop_detail_images(payload: dict[str, Any], urls: Iterable[Any]) -> int:
+    """从详情 HTML（`notes`）里删掉判为违规的 `<img>`，返回删掉几张。
+
+    ## 为什么必须有这一步（2026-12-08 实测）
+
+    `select_translatable_images` 会对详情图跑 OCR，判 `remove` 的图会从
+    「要翻译」的名单里剔掉 —— 但**只是不翻译，原图仍留在商品里**。
+    真正会删图的只有 `_drop_main_images`，而它只改 `imgUrls`（主图）。
+
+    现场证据（生产库 id=466 Csupershop，详情图 8 张）：
+
+        🔴remove  疑似厂家宣传：ODM
+        🔴remove  疑似厂家宣传：ODM
+
+    两张判了 remove 的厂家宣传图至今挂在商品上，跟着上架被判违规。
+    详情图里的中文图、1688 水印图同样如此。
+
+    ## 删除口径
+
+    直接复用 `image_store._drop_dead_detail_image` 的三段正则 —— 它已经处理了
+    妙手 notes 的三种 img 写法（完整 / 自闭合 / **最后一张被截断没有闭合**），
+    最后那种是历史 bug 高发点（20 张详情图只存回 8 张）。自己重写一遍正则
+    很容易又漏掉残缺标签，所以直接借用。
+    """
+    from services import image_store
+
+    notes = payload.get("notes")
+    if not isinstance(notes, str) or not notes:
+        return 0
+    targets = [str(u) for u in urls if isinstance(u, str) and u]
+    if not targets:
+        return 0
+    dropped = 0
+    for url in dict.fromkeys(targets):
+        notes, count = image_store._drop_dead_detail_image(notes, url)
+        dropped += count
+    if dropped:
+        payload["notes"] = notes
+    return dropped
 
 
 def _drop_main_images(payload: dict[str, Any], indexes: Iterable[Any]) -> int:
@@ -5183,6 +5450,12 @@ def _save_processed_draft(client: MiaoshouClient, *, detail_id: str, shop_id: st
     except Exception as exc:  # noqa: BLE001 - 规范化失败退回原样，交给妙手判
         logger.warning("规格规范化失败 detailId=%s：%s", detail_id, exc)
         upstream_payload = payload
+    # 2026-12-16：翻译把「秋季」写成 Musim Luluh（应为 Musim Luruh）→ 季节属性
+    # valueId 留空 → 妙手报「产品属性【季节】不支持自定义输入」，整件判失败。
+    # 认领/发布那条路（adapt_payload）本来就有这个映射，文字处理这条路一直没有 ——
+    # 同一个 helper 在这里也跑一遍（就地改 upstream_payload）。
+    if isinstance(upstream_payload, dict):
+        carrier_service.normalize_season_attributes(upstream_payload)
     # 重量还原：妙手草稿永远保存「采集原重」，不加增量。
     #
     # 增量是我们本地的运费口径（运费按最终包裹重量计费），只体现在成品仓

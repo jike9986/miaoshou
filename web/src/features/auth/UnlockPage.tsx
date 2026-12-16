@@ -66,7 +66,21 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
   const connected = status?.connected ?? false;
   const activeAccountId = status?.accountId ?? null;
 
-  const { data: shopsData } = useShops(status?.accountId, { enabled: connected });
+  // 登录/切换账号时回源一次店铺列表（2026-12-11）。
+  //
+  // 这里是 `currentShopId` 的源头：下面那个 effect 用 `shops[0]` 初始化
+  // 当前店铺，而全软件的认领、发布、自动化都用这个 session 值。
+  // 之前这里是 `refresh=false` —— 缓存里有东西就永远返回旧列表，
+  // 妙手侧新开的店铺**永远不会**出现在下拉框里（实测 34 个账号的缓存
+  // 全部过期，最短 80 分钟，最长 42 天）。
+  //
+  // 带 `refresh=1` 只影响打开软件/切账号这一次请求，之后页面间的切换
+  // 仍是正常缓存（staleTime 60 秒），不给日常操作增加任何延迟。
+  const { data: shopsData } = useShops(status?.accountId, {
+    enabled: connected,
+    refresh: connected,
+  });
+
   const shops = shopsData?.shops ?? [];
   const switchDisabled = disabled || selectAccount.isPending;
 

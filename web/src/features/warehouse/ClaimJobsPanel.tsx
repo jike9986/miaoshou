@@ -14,6 +14,12 @@ import { Badge, Button, Card, ErrorState, Progress } from "@/components/ui";
 import { useRefreshPublishLogs } from "@/lib/queries";
 import { toast } from "@/components/ui/toast";
 import { claimEta, claimEtaText, claimStageHint } from "@/features/warehouse/claimEta";
+import {
+  batchErrorAdvice,
+  batchErrorTone,
+  displayableBatchErrors,
+  normalizeBatchError,
+} from "@/features/warehouse/batchErrors";
 
 const labels: Record<string, string> = {
   pending: "待开始", running: "进行中", done: "已完成", failed: "失败",
@@ -43,6 +49,8 @@ const stageLabels: Record<string, string> = {
   waiting: "正在等待载体采集完成",
   link_failed: "货源链接采集失败",
   collect_failed: "载体采集未完成",
+  // 永久错误（账号没授权采集源等）：整批停下等人处理，不是「在处理」。
+  blocked: "已暂停：需要先在妙手后台处理账号授权",
   claim: "正在准备商品导入",
   warehouse: "正在准备目标店铺商品仓",
   fill: "正在写入并读回核验商品",
@@ -274,6 +282,23 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
           ? `店铺 ${failedShopIds.join("、")}`
           : `店铺 ${namedShops}`;
         const accountLabel = job.accountName || "";
+        // 卡片上要显示的所有错误（见下面渲染处的说明）。
+        // 顺序：永久错误（去后台就能修）在最前，其余按后端写入顺序。
+        const serverErrors = displayableBatchErrors(job.errors);
+        const progressReason = active && progress?.permanent
+          ? normalizeBatchError({
+              kind: "permanent",
+              needAuth: progress.needAuth,
+              channel: progress.channel,
+              message: progress.reason || "妙手账号授权异常，任务已暂停",
+              action: progress.action,
+              at: 0,
+            })
+          : null;
+        const visibleErrors = [
+          ...serverErrors,
+          ...(progressReason ? [progressReason] : []),
+        ];
         return (
           <Card key={job.id} className="p-4">
             <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -407,6 +432,50 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
                   ? " 点「重试失败店铺」只重发失败的店铺和商品，已发成功的不会重发。"
                   : " 请先核对采集箱，确认后再处理未成功的商品。"}
               </p>
+            )}
+            {/*
+              各种报错都要直接显示在卡片上（2026-12-08 负责人：
+              「这种各种各样的报错都要显示出来，这种没绑1688的也显示出来啊」）。
+
+              原来只有 `status === "failed"` 时才显示 `results` 里第一条失败件的
+              message —— 账号级问题（妙手账号没授权「阿里1688」采集源）完全看不到，
+              得点「查看明细」逐件翻。
+
+              现在三个来源合并显示、按严重度排序：
+                · `job.errors`         —— 后端写的结构化批次级原因（授权/中断/失败）
+                · `job.settings.progress.reason` —— 永久错误发生时正在做的事
+                · 逐件失败 message     —— 兜底，保证「有失败就一定有话」
+            */}
+            {visibleErrors.length > 0 && (
+              <div className="mt-2 space-y-1.5" role="alert">
+                {visibleErrors.slice(0, 3).map((error) => (
+                  <div
+                    key={error.key}
+                    className={
+                      batchErrorTone(error) === "auth"
+                        ? "rounded border border-warning-500 bg-warning-50 px-2.5 py-2 text-xs text-warning-700"
+                        : batchErrorTone(error) === "warning"
+                          ? "rounded border border-warning-500 bg-warning-50 px-2.5 py-2 text-xs text-warning-700"
+                          : "rounded border border-danger-500 bg-danger-50 px-2.5 py-2 text-xs text-danger-700"
+                    }
+                  >
+                    <p className="break-words font-medium">{error.message}</p>
+                    {error.action && (
+                      <p className="mt-0.5 break-words">{error.action}</p>
+                    )}
+                    {batchErrorAdvice(error) && (
+                      <p className="mt-0.5 break-words text-fg-muted">
+                        {batchErrorAdvice(error)}
+                      </p>
+                    )}
+                  </div>
+                ))}
+                {visibleErrors.length > 3 && (
+                  <p className="text-xs text-fg-muted">
+                    另有 {visibleErrors.length - 3} 条原因，展开明细可逐条查看。
+                  </p>
+                )}
+              </div>
             )}
             {expanded === job.id && (
               <div id={`claim-job-${job.id}`} className="mt-3 max-h-64 overflow-auto text-sm">

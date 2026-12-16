@@ -969,3 +969,412 @@ write=90, pool=90)` —— 每个阶段各自计时，**没有整体截止时间
 
 事故：`ocr_worker.py` 因此长期退出码 3，OCR 全废，纯图不再被筛掉，
 单件从几张变 21~26 张全翻，进而撑爆所有超时。
+
+## 错误不能说「稍后重试」除非重试真的有用（2026-12-08）
+
+分清三类，动作完全不同：
+
+| 类型 | 例子 | 处理 |
+|---|---|---|
+| 瞬时 | 网关超时 / 限流 | 退避重试（`_is_upstream_transient`） |
+| 永久 · 账号 | 未授权【阿里1688】/ 应用被禁用 / 令牌失效 | **立刻停**，说清去哪个后台授权 |
+| 永久 · 数据 | 字段超长 / 类目不存在 | 立刻抛，重试无用 |
+
+永久错误必须同时做两件事，缺一件用户就还是不知道怎么办：
+
+1. **停** —— 不要按链接/按块继续空转（实测 24~30 秒 → 3.8 秒，119.7 秒 → 7.6 秒）
+2. **上屏** —— 写进 `Batch.errors`（结构化 `{kind, message, action, needAuth}`）
+   和 `progress.reason/action`，卡片直接渲染，不能只写进 `BatchItem.message`
+   让人去点「查看明细」
+
+### 传上去才算数
+
+错误对象的标记（`permanent=True`）在**每一层包装时都要保住**。
+`collect_and_fill_carriers` 曾把 `CarrierError` 折成 `failures` 字符串，
+`permanent` 就此蒸发，上层照常重试 —— 单测全绿，实跑 119.7 秒。
+改这条链路时，务必在生产库上真跑一个批次。
+
+### `except XxxError: return None` 之前先问一句
+
+「这个异常会不会说明整条路都不通？」`find_in_common_box` 原来把
+「未授权」当成「公共箱里没有」，于是每条链接再失败一次。
+
+## 生产库脚本必须加载服务环境变量（2026-12-08）
+
+服务器上的诊断脚本如果只 `sys.path.insert` 而不读
+`/etc/aohuang-listing-v2.env`，会连到 SQLite，`Account` 表 0 行 ——
+看起来像「账号不存在」，其实是连错库。
+
+```python
+for line in open("/etc/aohuang-listing-v2.env", encoding="utf-8"):
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+```
+
+另外服务的 Python 是 `/opt/miaoshou-listing-v2/venv/bin/python`，
+系统 `python3` 没有 sqlalchemy。
+
+## 成品仓库的数量口径：627 是怎么算出来的（2026-12-08）
+
+负责人反复说过「每次我说成品仓库的都会算一些别的没有用的进去」——
+因为 `products` 表里同时躺着好几种不该算的货。**任何盘点都必须用
+`list_products` 的同一套条件**，不要自己按 status 数。
+
+```python
+# 成品仓库 = 这四条同时成立
+Product.deleted_at.is_(None)          # 软删除的不算
+Product.automation_result.is_(False)  # 还在自动化结果里的不算
+Product.status.in_(["ready", "published"])
+```
+
+实测（2026-12-08）：
+
+| 口径 | 件数 | 说明 |
+|---|---|---|
+| 表里所有行 | 981 | |
+| 其中 `archived` | 286 | 全是软删除的归档货 |
+| 其中 `ready` | 625 | **含 26 件软删除 + 42 件自动化结果** |
+| 其中 `published` | 70 | |
+| 存活（`deleted_at IS NULL`） | 669 | |
+| 存活但仍是自动化结果 | 42 | 还没「加入成品仓库」 |
+| **成品仓库** | **627** | ready 557 + published 70 |
+
+学员视角还要再减 19 件受限分组（`group_access.visible_group_ids`）：
+
+```
+自营海外仓 3 + 海外仓定制款 6 + 精品 10 = 19
+627 - 19 = 608   ← 学员看到的
+```
+
+**这 19 件保留隐藏**（负责人 2026-12-08 确认）：这三组走合作厂家、
+拿货价标高，学员按它发出去是卖一件亏一件。
+
+### 教训
+
+我第一次盘成 695 件，就是把「软删除 26」和「自动化结果 42」算进去了。
+按 `status` 直接 count 必然错，因为 `status` 与「在不在成品仓库」是两回事：
+`ready` 里既有软删除的、也有还没入仓的自动化结果。
+
+## 软删除的两批不能一起删（2026-12-08）
+
+`deleted_at IS NOT NULL` 一共 312 行，但性质完全不同：
+
+| 批次 | 件数 | 引用 | 处理 |
+|---|---|---|---|
+| `status=ready` | 26 | `product_claims` 0、`publish_logs` 0、`image_jobs` 0、`automation_run_items` 0 | **已真删**（备份 `_audit/purged_26_backup.json`） |
+| `status=archived` | 286 | `product_claims` 467、`publish_logs` 230、`image_jobs` 1、`automation_run_items` 1 | **不能删**，删了会连带毁掉认领与发布台账 |
+
+真删前必须先跑一次全表引用扫描（`information_schema` 里找所有带
+`product_id` 列的表），确认 0 引用才动手。只看 `publish_logs` 一张表
+会漏掉 `product_claims` —— 我第一次就漏了，差点把 286 件的 467 条
+认领记录一起带走。
+
+## 任何吃 onnxruntime 的脚本必须走短命子进程（2026-12-08 事故）
+
+### 事故
+
+我写了个图片合规扫描脚本 `_audit/image_audit_server.py`，**在同一个进程里
+连续跑了 627 件商品 × 最多 9 张图**。结果生产机被打死：
+
+```
+TCP 22/80/443 三次握手 0.00s 完成   ← 内核正常
+SSH banner        → 空/超时          ← sshd 不响应
+HTTP GET          → 10s 无任何数据    ← nginx/uvicorn 不响应
+ping              → 正常
+```
+
+内核能接连接、用户态全哑 —— 这是内存耗尽后的 swap 抖动。只能云控制台
+强制重启，SSH 进不去。
+
+### 这个坑项目里早就写过
+
+`server/services/ocr_runner.py` 开头原文：
+
+> 单件商品处理完，进程 RSS 从 223 MB 涨到 1075 MB，**结束后不回落**；
+> 连续处理 8 件就顶到 6.5 GB 被内核 OOM 杀掉。
+> 唯一可靠的办法是**把 OCR 放进短命子进程**。
+
+我读过这段，还是写了单进程循环。所以规则不能只是「记得」：
+
+### 硬性要求
+
+**任何 import `onnxruntime` / 调 `_rapidocr_engine()` 的代码，必须满足全部四条：**
+
+1. **一批一进程** —— 用 `subprocess.run([python, ...])` 拉起，跑完退出。
+   主进程只持有文字结果（几 KB）。绝不在主进程里循环调 engine。
+2. **内存闸** —— `resource.setrlimit(RLIMIT_AS, ...)` 给自己封顶，
+   超了是自己被 SIGKILL，内核立刻回收，不连累 nginx/sshd。
+3. **启动前体检** —— 读 `/proc/meminfo` 的 `MemAvailable`，低于 1.5 GB 直接退出。
+   生产服务优先。
+4. **批间让路** —— 每批之间 `sleep`，把 CPU 还给 Pacer / 发布任务。
+
+参考实现：`_audit/image_audit_safe.py`（四道闸都有）。
+
+### 判断「服务是不是真的挂了」
+
+别只 `curl` 就下结论说「服务器 CPU/内存没满」。区分这两种状态：
+
+| 现象 | 含义 |
+|---|---|
+| `connect()` 立即成功，但 `recv()` 超时 | **内核活着，用户态卡住** → 内存/IO 卡死 |
+| `connect()` 就超时 | 网络/防火墙/机器关机 |
+
+上一版我 ping 通了就说「网络正常、可能是 VPN」，方向错了：
+握手成功恰恰说明网络没问题，问题在服务器用户态。
+
+## 大范围扫描必须可断点续跑（2026-12-08）
+
+627 件的扫描跑到一半被打断，如果重跑就等于把风险再赌一次。
+输出用 **jsonl 追加**，启动时先读已有结果、跳过已完成的 id。
+`_audit/image_audit_safe.py` 已按此实现。
+
+## 图片违规检测的三类缺口 + 一条铁律（2026-12-08）
+
+负责人：「为什么自动化处理的时候还会有这些」+「OCR 一挂就不能处理啊」。
+
+### 铁律：`remove` 不等于删除
+
+`select_translatable_images()` 对主图/详情图/SKU 图三类都会跑 OCR，
+但它的返回值是**「要提交翻译的图」**，不是「要保留的图」：
+
+```python
+picked = select_translatable_images(payload, ...)   # 只含要翻译的
+for source in ("main", "sku", "detail"):
+    urls = picked.get(source)      # 判 remove 的图只是不在这份名单里
+```
+
+**判 `remove` 的图只是「不翻译」，原图仍留在商品里。**
+
+真正会删图的只有 `_drop_main_images(payload, removeIndexes)`，而它只改
+`payload["imgUrls"]`（主图）。详情图在 `notes` 的 HTML 里、SKU 图在
+`skuPropertyList` 里，**没有任何删除逻辑**。
+
+现场铁证（生产库 id=466，详情图 8 张）：
+
+    🔴remove  疑似厂家宣传：ODM
+    🔴remove  疑似厂家宣传：ODM
+
+这两张判了 remove 的图一直挂在商品上，跟着上架被判违规。
+
+修法：新增 `gate_service.detail_image_gate()` + `warehouse_service._drop_detail_images()`，
+在保存前把 `removeUrls` 从 `notes` 里真正删掉。删 img 必须复用
+`image_store._drop_dead_detail_image()` 的三段正则 —— 妙手 notes 的最后一张图
+经常缺闭合标签（`<img src="...jpg` 没有 `">`），自己写正则必然漏。
+
+### 三类漏判（词库缺口）
+
+原来 `classify_text` 只有「厂家宣传」「尺码表」两类，下面这些全部判 keep 放过：
+
+| 漏判 | 实测 |
+|---|---|
+| 品牌名 | `855` 图上 `Dior` → keep |
+| 他平台水印 | `935` 图上 `taobao.com`、`923` 图上 `Lazada/Shopee` 墙 → keep |
+| 绝对化用语 | `493` 图上 `Pilihan Terbaik` 金徽章 → keep |
+
+已补 `BRAND_WORDS` / `PLATFORM_WORDS` / `ABSOLUTE_WORDS` / `_FAKE_RATING`。
+判定顺序：**品牌 → 平台引流 → 厂家宣传 → 尺码图 → 绝对化 → 中文 → keep**，
+致命项优先（一条图上可能同时有多个问题）。
+
+匹配用独立词边界：`vans` 不能命中 `advance`，`apple` 不能命中 `pineapple`。
+`tiktok` 不列入平台词 —— 那是我们自己的平台。
+
+### 单字不算中文
+
+`CHINESE` 原本「有汉字就判」，实测 16 件 blocker 里 8 件是 OCR 把图案、
+商标误读成汉字（`二二二二` 是鞋面花纹、`心` 是装饰、`大` 是图形商标）。
+现在按「连续 ≥3 个汉字」判中文文案；单字降级为 `review` 交人工看图。
+
+### OCR 失败必须阻断（负责人口径）
+
+`detail_image_gate` 原来 OCR 异常时 return 空 `removeUrls` + 一条 warning，
+等于「没查出问题 = 没问题」—— 图根本没被看过就上架了。
+
+现在 OCR 异常、或任一张图 OCR 失败，都返回 `error=True`，
+由 `pre_save_gate` 转成 block：
+「详情图没能完成 OCR 核验，已停止保存」。人工确认后可传
+`allow_image_review=True` 放行（会记一条 warning，说明图未核验）。
+
+**没看过 ≠ 没问题。** 这条同样适用于以后任何新增的检测环节。
+
+### 为什么改了这些还要靠全量体检
+
+自动化只能在**入仓那一刻**拦。已经入库的 626 件是按旧规则进来的，
+规则改了不会回溯。所以：
+
+  · 新增规则后，存量必须单独跑一次全量体检（`_audit/image_audit_safe.py`）
+  · 体检脚本必须走短命子进程（见上一节，否则 OOM 打死生产机）
+
+## 认领断点续跑：载体必须记账（2026-12-11）
+
+### 负责人要求（原话）
+
+> 批次里面如果成功覆盖的就会打上标记，而失败和没有开始覆盖的都没有，
+> 下次继续恢复任务的时候就会把前面失败的和没有做完的全部弄完，
+> 其次没有建出来的载体还是接着弄懂吗，我要的以后也没问题懂吗
+
+### 现场事故
+
+607 件的认领跑成 397 成功，**采集箱里却有 500 条**，全是同一件商品的
+不同载体草稿（同一个 `commonId=4196183494`，创建时间从 16:30 到 17:06
+每分钟 10~17 条，匀速刷了 36 分钟）。
+
+差额 103 条 = 「载体建出来了，但覆盖失败/中断」留下的空壳。
+
+根因不是复制逻辑错，而是**批次表里根本不存载体 ID**：
+`carrier_created` 事件只写进 `progress`（给界面看的临时状态），
+数据库里什么都不留。于是：
+
+  · 覆盖失败 → 那件商品被判 failed
+  · 但它的载体其实已经建出来了，只是没人记得 ID
+  · 续跑只能重新建 → 采集箱 500 → 700 → …，越跑越脏
+
+### 修复：两列 + 三态
+
+`batch_items` 新增：
+
+| 列 | 类型 | 含义 |
+|---|---|---|
+| `carrier_id` | BigInteger | 上游草稿 ID（`collectBoxDetailId`） |
+| `carrier_stage` | String(16) | `""` 未建 / `built` 已建未覆盖 / `covered` 已覆盖成功 |
+
+写入时机：
+
+  · `carrier_created` 事件 → `carrier_id` + `carrier_stage="built"`（**只 flush 不 commit**）
+  · 覆盖成功 → `carrier_stage="covered"`
+
+### 续跑口径（改自旧行为）
+
+旧：只捡 `pending`，`failed` 一律不碰 —— 那 3 件「结果未知」永远卡住，
+用户得手工去采集箱一条条认。
+
+新：`pending` + `failed` 都续跑，成功件跳过。安全性靠 `carrier_id` 保证：
+
+  · 已建出载体 → 复用那个草稿**重新覆盖**，不复制新的 → 不会多出重复草稿
+  · 没建出载体 → 正常建，跟第一次一样
+
+所以「结果未知」不再需要人工核对：载体 ID 就是核对结果。
+
+### 复用怎么走
+
+`continue_job` 把 `{warehouseId: carrierId}` 写进新批次的
+`settings.request.reuseCarriers` → `publish(_reuse_carriers=...)` 按组
+换成本组下标（`local_reuse`）→ `collect_and_fill_carriers(reuse_carriers=...)`：
+
+```python
+reuse_indexes = set(reuse)
+for idx in sorted(reuse):
+    publish_carrier(reuse[idx])      # 先塞进队列
+missing = len(payload_list) - len(reuse_indexes)
+collect_carriers(count=missing)      # 生产者只补缺失的
+```
+
+**顺序必须与 `payload_list` 对齐**：消费者按下标取 payload 去覆盖，
+下标错了会把 A 商品的数据写进 B 商品的草稿。
+
+### 两个必须记住的坑
+
+**① 记账只能 flush，不能 commit**
+
+`report` 回调是在 `publish` 内部被调用的。如果那里 `db.commit()` 或
+`db.rollback()`，会把调用方正在用的会话状态（`stop_after_chunk` /
+unknown outcome 判定）一起打乱 —— 实测表现为「上游已经报超时了，
+下一块却还在继续跑」。
+
+**② 模型和迁移必须一起加进部署清单**
+
+`models/batch.py` 和 `migrations/versions/xxx.py` 之前都不在
+`scripts/deploy_server.py` 的 FILES 里。不加的后果：
+线上模型是旧的 → 读 `carrier_id` 直接 `AttributeError`；
+或者模型与库不一致看不出来，表现为「续跑永远从头建载体」。
+
+清单守卫这次拦住了，报「遗漏 migrations/versions/20261211_0001_carrier_resume.py」。
+
+## 跨店铺写入：马来 + 菲律宾共用英语数据（2026-12-11）
+
+### 负责人提的问题（原话）
+
+> 从成品仓库认领，比如说是认领到马来店铺，然后认领成功之后，在妙手采集箱
+> 里面更换认领到其他国家店铺，覆盖的所有数据都会丢失只剩下未覆盖的载体，
+> 切换回马来又显示了
+
+> 现在只需要马来和菲律宾，这两个是一次写入不增加时间吧
+
+### 根因：妙手的数据按 shop 维度各存一份
+
+`claim_to_shop(detail_ids, shop_ids)` 和 `save_shop(detail_id, shop_id, ...)`
+都带 shopId。**一个载体 ID 在不同 shop 下对应不同数据** —— 我们只写了马来
+那一维，所以切到菲律宾看到的是空壳。数据没丢，是那个维度从没写过。
+
+`_carrier_snapshot` 的注释早就写明了这个模型：
+
+> 公共箱复制出来的载体可能是两种维度之一：
+> `"shop"` 已归属某个店铺 → `get_shop_collect_item_info(detailId, shopId)`
+> `"site"` 只归属站点 → `get_site_collect_item_info(detailId, site)`
+
+### 为什么「顺便写」几乎不增加时间
+
+关键在**语言**，不在国家：
+
+| 站点 | 语言 | 能否共用英语数据 |
+|---|---|---|
+| MY 马来 | `["ms", "en"]` | ✅ |
+| PH 菲律宾 | `["en"]` | ✅ 与 MY 共用 |
+| SG 新加坡 | `["en", "zh"]` | ❌ 含 zh，不在 MY 集合里 |
+| TH 泰国 | `["th"]` | ❌ 完全不同 |
+| VN 越南 | `["vi"]` | ❌ |
+| ID 印尼 | `["id"]` | ❌ |
+
+马来和菲律宾共用同一份英语 body，**不需要额外翻译**，只多几次 save_shop 往返。
+
+### 实现
+
+| 位置 | 改动 |
+|---|---|
+| `publish_service._compatible_extra_shops` | 按**语言集合**判定，不用站点白名单 |
+| `publish_service.publish` | 算出 `extra_shop_ids`，传进 `progress_options` |
+| `carrier_service.collect_and_fill_carriers` | 新增 `extra_shops` 参数 |
+| `carrier_service.fill_carriers` | 新增 `extra_shops`，主店铺先写，附加店铺失败只记日志 |
+| `carrier_service._multi_shop_body` | 把 body 的 `shopIdToWarehouseIdAndStockMap` 按店铺展开 |
+
+### 判定口径（安全边界，别放宽）
+
+候选店铺的语言集合必须是**目标集合的子集**，且包含 payload 实际用的语言：
+
+```
+MY(ms,en) → PH(en)        ✅ en ⊂ {ms,en}
+MY(ms,en) → SG(en,zh)     ❌ zh 不在 {ms,en} 里
+TH(th)    → MY(ms,en)     ❌ 泰语数据灌进马来站 = 违规内容
+PH(en)    → MY(ms,en)     ❌ 马来站要 ms，反过来不安全
+```
+
+**为什么不写站点白名单**：站点会变（新开站、改语言政策）。按语言集合判断，
+以后新增站点自动适用，不用改代码。
+
+### 仓库 ID 每个店铺不同（实测）
+
+```
+MY 19977183 → 仓库 7706360053603878664
+PH 20193320 → 仓库 7709383880087947060
+```
+
+所以 `shopIdToWarehouseIdAndStockMap` 必须按店铺分别填：
+`{MY: {MY仓: 库存}, PH: {PH仓: 库存}}`。这个结构妙手本来就是多店铺的。
+
+### 写入顺序与失败策略
+
+1. **主店铺先写**，失败立刻抛（它必须成功）
+2. **附加店铺后写**，失败只记 warning，不把整件判失败
+   —— 主店铺已经可用，不能因为第二个店铺的偶发错误让商品白处理
+
+### 生产验证
+
+```
+账号 12 黄映明: MY(19977183) + PH(20193320) → 顺带写入 [20193320] ✅
+账号 8 奚佳玥:  MY(19974446) + PH(20075695) → 顺带写入 [20075695] ✅
+账号 21 任秀俊: MY(19435690) + PH(20549193) → 顺带写入 [20549193] ✅
+```
+
+测试：`tests/test_multi_shop_fill.py` 13 条，覆盖 4 种语言组合 + 禁用店铺 +
+body 展开 + 写入顺序。

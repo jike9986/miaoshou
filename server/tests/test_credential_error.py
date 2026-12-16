@@ -77,12 +77,27 @@ def test_business_errors_are_not_credential_errors():
 
 
 def test_credential_error_message_tells_where_to_fix():
-    """报错必须能据以行动：说清是妙手后台、恢复后重新授权。"""
+    """报错必须能据以行动：说清是妙手后台、恢复后重新授权。
+
+    2026-12-08 调整：文案从 `collect_carriers` 内联字符串提成了
+    `_credential_guidance()`（要按「未授权【阿里1688】」这类原文分诊，
+    见 tests/test_permanent_error_visible.py）。断言目标跟着挪，
+    语义不变：**结论必须指出去哪里修**。
+    """
     import inspect
     src = inspect.getsource(carrier_service.collect_carriers)
     assert "accountReauth" in src
-    assert "妙手开放平台" in src
-    assert "恢复后重新授权" in src
+
+    from tests.test_permanent_error_visible import UNAUTHORIZED_1688
+    message, action, channel = carrier_service._credential_guidance(UNAUTHORIZED_1688)
+    assert channel == "阿里1688"
+    assert "妙手后台" in action and "阿里1688" in action
+
+    app_message, app_action, _ = carrier_service._credential_guidance(
+        "妙手接口失败 [appNotFound]：应用不存在或已禁用")
+    assert "妙手开放平台" in app_action
+    assert "恢复后重新授权" in app_action
+
 
 
 def test_progress_whitelist_keeps_error_fields():

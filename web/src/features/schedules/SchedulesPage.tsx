@@ -102,7 +102,9 @@ export function SchedulesPage({ tab: initialTab }: { tab?: "schedules" | "histor
   const schedulesQuery = useSchedules(auth?.accountId ? { accountId: auth.accountId } : {}, {
     enabled: connected,
   });
-  const shopsQuery = useShops(auth?.accountId, { enabled: connected });
+  // 进入定时任务页时回源（2026-12-11）：新开的店铺要能立刻选到。
+  const shopsQuery = useShops(auth?.accountId, { enabled: connected, refresh: connected });
+
   const templatesQuery = useTemplates(connected);
 
   const createSchedule = useCreateSchedule();

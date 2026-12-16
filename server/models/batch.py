@@ -21,6 +21,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Float,
     ForeignKey,
     Index,
@@ -89,6 +90,26 @@ class BatchItem(Base):
     payload_hash: Mapped[str] = mapped_column(String(64), default="")
     # 试过几次（失败累计）。retry_failed 不清零：要能看出「这件反复失败」。
     attempt: Mapped[int] = mapped_column(Integer, default=0)
+    # 上游已经建出来的载体草稿 ID（collectBoxDetailId）。
+    #
+    # ## 为什么必须持久化（2026-12-11 负责人提出）
+    #
+    # 负责人原话：「批次里面如果成功覆盖的就会打上标记，而失败和没有
+    # 开始覆盖的都没有，下次继续恢复任务的时候就会把前面失败的和没有
+    # 做完的全部弄完，其次没有建出来的载体还是接着弄懂吗，我要的以后
+    # 也没问题懂吗」。
+    #
+    # 现场事故：607 件跑成 397 成功，采集箱里却有 **500 条**。差额 103 条
+    # 是覆盖失败/中断时建出来、但没被记录的空壳载体 —— 批次表里根本没存
+    # 载体 ID，所以「哪些建出来了」无从得知，续跑只能重新建，
+    # 越跑采集箱越脏（500 → 700 → …）。
+    #
+    # 存下来之后：续跑时先看这个字段，有就直接拿来重新覆盖，
+    # 没有才去建新的。空壳载体本身是能覆盖的（它就是干这个用的），
+    # 不该浪费重建。
+    carrier_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # 载体是在哪一步停下的：""（未建）/ built（已建出，未覆盖）/ covered（已覆盖）
+    carrier_stage: Mapped[str] = mapped_column(String(16), default="", nullable=False)
     created_at: Mapped[float] = mapped_column(Float, default=now_ts)
     updated_at: Mapped[float] = mapped_column(Float, default=now_ts, onupdate=now_ts)
 

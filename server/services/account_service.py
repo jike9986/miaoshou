@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +19,8 @@ from core import errors
 from core.constants import SITE_LANGUAGES, SITE_NAMES
 from core.utils import clean_text, now_ts, redact
 from models.account import Account
+
+logger = logging.getLogger(__name__)
 from models.account_binding import AccountBinding
 from models.operator import Operator
 from models.shop import Shop
@@ -254,6 +257,16 @@ def _with_site_fallback(shops: list[dict[str, Any]],
     return rows
 
 
+# 店铺列表缓存有效期（2026-12-07）。
+#
+# 妙手侧新开店铺后，本地缓存不会自己更新。原来缓存**永不过期**，
+# 于是新店铺永远不显示（负责人反复反馈「后面开通新的店铺这里不会显示出来」）。
+#
+# 5 分钟是个折中：既不会每次打开页面都打一次上游 shop_list
+# （那个接口一次要几百毫秒到一秒），又能保证新店铺最多晚 5 分钟出现。
+SHOPS_CACHE_TTL_SECONDS = 300
+
+
 def cached_shops(account: Account) -> list[dict[str, Any]]:
     try:
         data = json.loads(account.shops or "[]")
@@ -271,12 +284,43 @@ def cached_shops(account: Account) -> list[dict[str, Any]]:
 
 def fetch_shops(db: Session, account: Account, *, refresh: bool = False
                 ) -> tuple[list[dict[str, Any]], bool]:
-    """取店铺列表；返回 (店铺, degraded)。upstream 失败时降级到缓存。"""
+    """取店铺列表；返回 (店铺, degraded)。upstream 失败时降级到缓存。
+
+    ## 2026-12-07：缓存过期自动回源
+
+    负责人：「连接 key 的时候这个店铺是只有一个店铺，后面开通新的店铺
+    这里不会显示出来」。
+
+    根因：`refresh=False` 时只要缓存非空就**永远**返回缓存，不看时间。
+    妙手侧新开的店铺于是永远不会出现在下拉框里，除非手工调用带
+    `refresh=1` 的接口 —— 而前端从来没有传过这个参数。
+
+    现在：缓存超过 `SHOPS_CACHE_TTL_SECONDS` 就自动回源一次。
+    正常使用下最多晚 5 分钟就能看到新店铺，不需要任何手工操作。
+    上游失败仍按原逻辑降级到旧缓存（宁可显示旧店铺，也别把列表清空）。
+    """
     if not refresh:
         cached = cached_shops(account)
         if cached:
-            return cached, False
-    client = account_client(account)
+            age = now_ts() - float(getattr(account, "shops_synced_at", 0) or 0)
+            if age < SHOPS_CACHE_TTL_SECONDS:
+                return cached, False
+            # 缓存过期：继续往下走回源；回源失败会在下面降级回这份缓存
+    # ## 建客户端也可能失败，同样要降级（2026-12-07）
+    #
+    # `account_client()` 要解密凭据，密钥轮换 / 凭据文件损坏 / 账号被禁用
+    # 时它直接抛错。原来这行在 try 之外 —— 于是「凭据有点问题」会让
+    # 整个店铺下拉框变空，用户看到的是「一个店铺都没有」，
+    # 而其实本地缓存里有完整的旧列表。宁可显示旧店铺让人能继续操作。
+    try:
+        client = account_client(account)
+    except Exception as exc:  # noqa: BLE001 - 降级优先，别把列表清空
+        cached = cached_shops(account)
+        if cached:
+            logger.warning("店铺回源建客户端失败，降级到缓存：%s",
+                           type(exc).__name__)
+            return cached, True
+        raise
     try:
         response = client.shop_list(page_no=1, page_size=100)
     except MiaoshouError as exc:

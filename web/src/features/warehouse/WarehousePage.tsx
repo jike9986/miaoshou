@@ -82,6 +82,10 @@ import {
 import { ClaimJobsPanel } from "@/features/warehouse/ClaimJobsPanel";
 import { AccountSwitcher } from "@/features/auth/UnlockPage";
 
+// 2026-12-15：1000 保留 —— 负责人要「全选然后认领采集箱」，跨页全选太麻烦。
+// 后端 api/warehouse.py 的 PAGE_SIZE_HARD_CAP 也回到 1000。
+// （pageSize=1000 服务端要 ~1 秒，这是已知代价；见
+//  docs/features/warehouse/slow-loading-2026-12-15.md）
 const PAGE_SIZE_OPTIONS = [20, 50, 100, 200, 500, 1000];
 
 type WarehouseTab = "products" | "batch" | "automation";

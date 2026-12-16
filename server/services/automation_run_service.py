@@ -63,12 +63,51 @@ def recover_interrupted_runs_on_startup(db: Session) -> int:
     run_ids: set[str] = set()
     product_ids: set[int] = set()
     for item in items:
-        item.process_status = "failed"
-        item.process_reason = "处理过程中断（服务重启），请重试这一件。"
-        item.updated_at = now_ts()
-        run_ids.add(str(item.run_id))
-        if item.product_id:
-            product_ids.add(int(item.product_id))
+        # ## 先核对商品实际状态，别急着判失败（2026-12-14）
+        #
+        # 负责人：「现在是全部失败，但是自动化结果里面二十个我看都处理好了
+        # 都入仓库了到底是什么情况」「你不觉得很矛盾吗」。
+        #
+        # 矛盾是真的：主流程「保存商品 → 标成功」是两步，服务重启打断在
+        # 两步之间，商品已经完好（status=ready、草稿核验一致），任务记录
+        # 却停在 running → 一律标 failed。界面上 20/20 失败，仓库里 20 件
+        # 全好好的 —— 两边都没错，错在恢复逻辑没看商品。
+        #
+        # 修法：重启恢复时先查商品。文字处理完成（textDone=True）且草稿
+        # 核验一致（draft_verified_revision == revision）的，说明实际工作
+        # 已经做完，只差「标成功」这一步 —— 直接恢复成 succeeded，
+        # automation_result 由正常链路补上，用户看到的就是「全部成功」。
+        # 真没做完的（商品不存在/核验不一致）才标 failed。
+        product_id = item.product_id
+        recovered = False
+        if product_id:
+            try:
+                product = db.query(Product).filter(
+                    Product.id == int(product_id)).one_or_none()
+                if product is not None:
+                    result = item.process_result if isinstance(
+                        item.process_result, dict) else {}
+                    text_done = result.get("textDone") is True
+                    draft_ok = (
+                        product.draft_verified_revision is not None
+                        and product.draft_verified_revision == product.revision
+                        and product.status in ("ready", "published")
+                        and product.deleted_at is None)
+                    if text_done and draft_ok:
+                        item.process_status = "succeeded"
+                        item.process_reason = ""
+                        item.updated_at = now_ts()
+                        run_ids.add(str(item.run_id))
+                        recovered = True
+            except Exception:  # noqa: BLE001 - 核对失败按原来的 failed 处理
+                pass
+        if not recovered:
+            item.process_status = "failed"
+            item.process_reason = "处理过程中断（服务重启），请重试这一件。"
+            item.updated_at = now_ts()
+            run_ids.add(str(item.run_id))
+            if item.product_id:
+                product_ids.add(int(item.product_id))
 
     # Also fix publish_status=running
     pub_items = db.query(AutomationRunItem).filter(
@@ -98,6 +137,65 @@ def recover_interrupted_runs_on_startup(db: Session) -> int:
 
     logger.info("启动恢复：重置 %d 件中断的自动化处理 item（清除 %d 件图片排队状态）",
                 len(items), len(product_ids))
+    return len(items)
+
+
+def recover_abandoned_queued_items(db: Session) -> int:
+    """把「永远等不到执行」的 queued 项收尾（2026-12-05）。
+
+    ## 为什么需要
+
+    `recover_interrupted_runs_on_startup` 只收拾 `running`，`queued` 没人管。
+
+    而 queued 的执行者是**浏览器**：`AutomationPage` 的并发池从队列里取下一件
+    逐件调 `/process`。只要页面刷新、浏览器关闭、或者前端判定超时停止，
+    队列里剩下的项就永远停在 queued —— 数据库里没有别的东西会去跑它们。
+
+    现场（2026-12-05 100 件批次 `arun_173ba63766635177d46aefae`）：
+    批次界面显示 100/100 完成，实际库里有 6 件 queued，run 状态卡在 queued
+    一直不结束。用户看到「完成」与「还有没处理的」并存，无从下手。
+
+    ## 判据
+
+    只收「批次本身已经不是 running」时还挂着的 queued —— 那说明执行者走了。
+    批次还在 running 的话，queued 是**正常的等待队列**，绝不能动。
+
+    标记为 needs_review（不是 failed）：这些商品从没被处理过，没有未知的
+    上游副作用，标成「待复核」比「失败」更准确，用户点重试即可。
+    """
+    import logging
+    logger = logging.getLogger("aohuang.api")
+
+    runs = db.query(AutomationRun).filter(
+        AutomationRun.status.in_(["done", "stopped", "failed", "queued"])).all()
+    if not runs:
+        return 0
+    run_ids = [str(run.id) for run in runs]
+    items = db.query(AutomationRunItem).filter(
+        AutomationRunItem.run_id.in_(run_ids),
+        AutomationRunItem.process_status == "queued").all()
+    if not items:
+        return 0
+
+    touched: set[str] = set()
+    for item in items:
+        # ## 未开始处理的也算失败，不再用「待核对」（2026-12-15）
+        #
+        # 负责人反复强调：「只显示失败或者成功」「不要出现待核对，我是做全自动的」。
+        # 这些条目从来没被处理过（执行端已退出），没有未知的上游副作用 ——
+        # 按「成功/失败」两态口径就该记 failed，用户点重试即可。
+        item.process_status = "failed"
+        item.process_reason = "未开始处理（执行端已退出），请重试这一件。"
+        item.updated_at = now_ts()
+        touched.add(str(item.run_id))
+    db.commit()
+
+    for run_id in touched:
+        run = db.query(AutomationRun).filter(AutomationRun.id == run_id).one_or_none()
+        if run is not None:
+            _recompute(run, _items(db, run_id))
+
+    logger.info("收尾 %d 件未开始处理的自动化 item（执行端已退出）", len(items))
     return len(items)
 
 
@@ -141,7 +239,8 @@ def _recompute(run: AutomationRun, rows: list[AutomationRunItem]) -> None:
     run.updated_at = now_ts()
 
 
-def _row_images_pending(row: AutomationRunItem, *, now: float | None = None) -> bool:
+def _row_images_pending(row: AutomationRunItem, *, now: float | None = None,
+                        images_override: Mapping[str, Any] | None = None) -> bool:
     """这一件的图片任务是否还在进行中（run 该保持 running）。
 
     ## 不能只看 `queued is True`（2026-12-01 修）
@@ -172,12 +271,41 @@ def _row_images_pending(row: AutomationRunItem, *, now: float | None = None) -> 
 
     所以：`queued=true` 且无提交痕迹时，只有超过
     `STALE_IMAGE_MARKER_SECONDS` 才判定为残骸。
+
+    ## `images_override`（2026-12-14）
+
+    默认读 `row.process_result["images"]` —— 那是**已经落库的**状态。
+    但 `mark_process` 在**标成功之前**就要判断，此时 row 还是 running，
+    传进来的 `images` 来自 product（更新、更真实）。
+
+    传了 override 就跳过 `process_status == "succeeded"` 这个前提，
+    直接按传入的 images 判断 —— 否则 mark_process 里永远返回 False，
+    等于没检查。
     """
-    if row.process_status != "succeeded":
+    override = images_override is not None
+    if not override and row.process_status != "succeeded":
         return False
     result = row.process_result if isinstance(row.process_result, dict) else {}
-    images = result.get("images")
-    if not isinstance(images, Mapping) or not images.get("queued"):
+    images = images_override if override else result.get("images")
+    if not isinstance(images, Mapping):
+        return False
+    # override 模式下（mark_process 标成功前的检查）：
+    # 只拦「图片确实还没跑完」的两种情况，别的一律放行 ——
+    # 这里的职责是**别把没翻的图当成功**，不是重新实现整套状态机。
+    #   ① queued=True：还在队列里
+    #   ② completed=True 但一张都没提交过（submitted==0 且无 jobs）
+    #      —— `completed` 只是默认值，没有提交痕迹就不是证据
+    if override:
+        if images.get("queued") is True:
+            return True
+        jobs = images.get("jobs")
+        has_jobs = isinstance(jobs, (list, tuple)) and len(jobs) > 0
+        submitted = images.get("submitted")
+        has_submit = isinstance(submitted, int) and submitted > 0
+        if images.get("completed") is True and not has_jobs and not has_submit:
+            return True
+        return False
+    if not images.get("queued"):
         return False
     # 有实际提交痕迹 → 真的在跑，多点耐心
     jobs = images.get("jobs")
@@ -505,11 +633,33 @@ def recover(db: Session, run: AutomationRun) -> dict[str, Any]:
         # 「客户端在处理响应前中断」的真实成因是服务端重启（部署）或网络断，
         # 商品本身没问题 —— 标成待核对等于把「重跑一次就好」的事丢给人。
         # 记 failed 后运营直接重试即可，状态只有成功/失败两种。
-        if row.process_status == "running":
+        #
+        # ## 但「还在跑」的不能判死（2026-12-15）
+        #
+        # 负责人：「为什么又失败了能不能行」。
+        #
+        # 现场：`arun_3820bce89a3e1f99872f87c7` 16:51:43 起了 5 件，
+        # 16:54:29 前端调了一次 `POST /recover`，5 件全部被这行判成 failed
+        #（「处理过程中断（服务重启或网络断开）」）—— **没有任何重启**，
+        # 服务日志里那 5 件的上游请求还在正常返回。
+        #
+        # 触发路径：`AutomationPage` 的 useEffect 只要看到
+        # `latestRunQuery.data.run.status === "running"` 且本地 `running`
+        # 为 false（刷新页面 / 切页回来 / 重新挂载），就调 recover。
+        # 而 recover 无条件把所有 running 判死 —— 于是**刷新一次页面
+        # 就杀掉一批正在处理的商品**。
+        #
+        # 修法：只有「真的很久没动静」的 running 才判死。
+        # 阈值用 STALE_RUN_SECONDS（10 分钟）—— 正常一件 3-5 分钟，
+        # 没有被 touch 超过 10 分钟就是真卡住，这时候判失败才对。
+        stale_before = now_ts() - STALE_RUN_SECONDS
+        if (row.process_status == "running"
+                and float(row.updated_at or row.created_at or 0) < stale_before):
             row.process_status = "failed"
             row.process_reason = "处理过程中断（服务重启或网络断开），请重试这一件。"
             row.updated_at = now_ts()
-        if row.publish_status == "running":
+        if (row.publish_status == "running"
+                and float(row.updated_at or row.created_at or 0) < stale_before):
             row.publish_status = "failed"
             row.publish_reason = "发布过程中断（服务重启或网络断开），请重试发布。"
             row.updated_at = now_ts()
@@ -621,17 +771,23 @@ def complete_image_processing(db: Session, product: Product) -> None:
     if images is None:
         return
     db.flush()  # updated_at must describe the exact payload and readback proof.
+    # 查 succeeded / needs_review / **running**（2026-12-14 加 running）。
+    #
+    # running 是 12-14 改动引入的中间态：主流程标成功时发现图片还在跑，
+    # 就把条目留成 running（「图片处理中，等待完成」）。图片线程跑完后
+    # 必须把它捞起来恢复成 succeeded —— 否则 20 条永远卡在 running，
+    # 界面却显示「已完成」，负责人问「为什么显示待核对」就是这一批。
+    #
     # 只查 succeeded 会漏掉「图片线程上一轮把它标成 needs_review」的项：
     # 那次失败的图片最终跑成功了，但 process_status 永远停在 needs_review，
     # 于是成品仓库的自动化结果列表（要求 succeeded）一直看不到这件商品
     # （2026-11-11 实测：负责人问「都处理好了为什么成品仓库没有」）。
-    # 这里把 needs_review 也查出来，核验通过后恢复成 succeeded。
     rows = (db.query(AutomationRunItem, AutomationRun)
             .join(AutomationRun, AutomationRun.id == AutomationRunItem.run_id)
             .filter(AutomationRunItem.product_id == product.id,
                     AutomationRun.owner_operator_id == product.operator_id,
                     AutomationRunItem.process_status.in_(
-                        ["succeeded", "needs_review"])).all())
+                        ["succeeded", "needs_review", "running"])).all())
     for row, run in rows:
         previous = dict(row.process_result or {})
         if previous.get("_imageGeneration") != product.automation_images.get("generation"):
@@ -657,10 +813,11 @@ def complete_image_processing(db: Session, product: Product) -> None:
                 "productId": str(product.id), "productUpdatedAt": product.updated_at,
                 "productRevision": product.revision,
             }
-            # 上一轮因图片问题被标成 needs_review 的，核验通过后必须恢复
+            # 上一轮因图片问题被标成 needs_review、或者被 12-14 改动留成
+            # running（「图片处理中，等待完成」）的，核验通过后必须恢复
             # succeeded：否则成品仓库的「自动化结果」列表永远过滤掉它
             # （那个列表要求 process_status == succeeded）。
-            if row.process_status == "needs_review":
+            if row.process_status in ("needs_review", "running"):
                 row.process_status = "succeeded"
                 row.process_reason = ""
         else:
@@ -732,7 +889,27 @@ def finish_process(db: Session, run: AutomationRun, item_id: Any, *, status: str
             Product.shop_id == row.source_shop_id,
         ).one_or_none()
         images = image_processing_result(product) if product is not None else None
-        pending_images = images is not None and images.get("queued") is True
+        # ## 「图片一张没提交」也必须算未完成（2026-12-14）
+        #
+        # 负责人：「为什么图片都没翻译就成功了，很多图片都没翻译为什么就显示成功了」。
+        #
+        # 实测同批 20 件里的 3 件（product 1036/1037/1038）：
+        #   1036: queued=false, completed=true, submitted=5, ImageJob 3 个 ready → 真翻了
+        #   1037: queued=true,  completed=false, submitted=0, ImageJob 0 个      → 一张没提交
+        #   1038: queued=false, completed=true,  submitted=0, ImageJob 0 个      → 一张没提交
+        #
+        # 后两件 `process_status` 都是 succeeded，界面算进「已完成 19/20」，
+        # 但草稿里还是中文原图 —— 用户看图就能发现。
+        #
+        # 根因：原来只把 `queued=True` 当「还在处理」。1038 那种
+        # `queued=false, completed=true, submitted=0` 是**图片线程还没真正
+        # 提交任务**时的中间态，`completed` 只是默认值，不是证据。
+        #
+        # 修法：直接复用 `_row_images_pending` 的判定 —— 它已经把
+        # 「queued 但无提交痕迹」按时间分成「正常中间态」和「僵尸残骸」，
+        # 是这套状态机里唯一权威的判断。这里再写一份必然跑偏。
+        pending_images = _row_images_pending(
+            row, now=now_ts(), images_override=images)
         failed_images = images is not None and images.get("failed", 0) != 0
         # 图片处理进行中（queued=True）或已完成/失败（queued=False 但 automation_images 存在）
         # 时，draft_verified_revision 可能还未由后台线程写回 —— 后台线程负责最终核验，
@@ -761,6 +938,25 @@ def finish_process(db: Session, run: AutomationRun, item_id: Any, *, status: str
             "productUpdatedAt": product.updated_at,
             "productRevision": product.revision,
         }
+        # ## 图片没跑完就不许标 succeeded（2026-12-14）
+        #
+        # 原来 `pending_images` 只用来决定 `server_verification` 是否为 None，
+        # `row.process_status` 照样被写成 succeeded —— 于是「图片还在队列」
+        # 和「图片一张没提交」都被算成「已完成」。
+        #
+        # 负责人看到的「识别中·已完成 19/20 件」，其中 3 件草稿里还是中文原图。
+        # 这是**假成功**：用户以为处理完了，实际发出去是没翻译的图。
+        #
+        # 处理方式：**保持 running**，不标 succeeded 也不标 needs_review。
+        #
+        # 为什么不是 needs_review：那是「需要人看一眼」的终态，会让人以为
+        # 出了问题。图片只是还在跑，`_recompute` 会维持 run 为 running，
+        # 等图片线程跑完由 `complete_image_processing` 恢复成 succeeded。
+        # `test_queued_without_image_jobs_cannot_publish` 钉的就是这条：
+        # 图片待处理时 run 必须是 running（既不能算完成，也不能算待核对）。
+        if pending_images and status == "succeeded":
+            status = "running"
+            reason = "图片处理中，等待完成"
     row.process_status = status
     row.process_reason = str(reason or "")[:2000]
     row.product_id = product_pk

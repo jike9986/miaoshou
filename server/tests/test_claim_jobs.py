@@ -38,11 +38,16 @@ def test_large_job_is_scoped_and_stops_on_unknown(monkeypatch):
         db.expire_all()
         batch = claim_job_service.get(db, batch.id, account.id)
         items = batch_service.items_of(db, batch.id)
-        assert [len(call) for call in calls] == [100, 100]
+        # 口径（2026-12-07 起，2026-12-11 复核）：
+        # 一块失败**不再中断整批** —— 「停止」的原意是防止在未知状态下重复
+        # 提交造成重复草稿，而那个顾虑只对**当前这块**成立（这块的上游结果
+        # 确实未知）。后面的块完全没碰过上游，没有理由不跑。
+        # 所以 354 件会跑满 4 块（100+100+100+54），第 2 块记失败，其余照常。
+        assert [len(call) for call in calls] == [100, 100, 100, 54]
         assert batch.status == "failed"
         assert [item.status for item in items] == (
-            ["ok"] * 100 + ["failed"] * 100 + ["pending"] * 154)
-        assert batch.current_index == 200
+            ["ok"] * 100 + ["failed"] * 100 + ["ok"] * 100 + ["ok"] * 54)
+        assert batch.current_index == 354
         assert batch_service.list_batches(db, account.id)["total"] == 0
     finally:
         db.close()

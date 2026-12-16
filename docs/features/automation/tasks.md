@@ -116,3 +116,168 @@
 ### 回归测试
 - `tests/test_admit_already_in.py`（3 条）
 - `tests/test_ocr_worker_syspath.py`（2 条）
+
+## 服务重启误判「全部失败」（2026-12-15，v0.1.108）
+
+### 负责人原话
+
+> 「现在是全部失败，但是自动化结果里面二十个我看都处理好了都入仓库了
+> 到底是什么情况」「你不觉得很矛盾吗」
+
+> 「为什么会显示待核对我不是之前就说了只显示失败或者成功吗」
+
+### 现场
+
+账号 12 黄映明 20 件自动化处理（12-15 10:58 起）：
+
+| 数据 | 状态 |
+|---|---|
+| 界面执行历史 | 20/20 **失败**，「处理过程中断（服务重启）」 |
+| 成品仓库 | 20 件全部 `status=ready`、`dvr==rev`、图已翻译 |
+| products.automation_result | False（**已入库的正常标记**） |
+
+### 根因（两处叠加）
+
+**① `recover_interrupted_runs_on_startup` 无脑判失败**
+
+服务重启时把所有 `running` 条目一律标 `failed`。但主流程
+「保存商品 → 标成功」是两步，重启打断在中间时商品已经完好，
+任务记录却停在 running → 全部误判。
+
+12-14 我把「图片未完成」的条目留成 running（防止假成功），
+正好撞上 11:09 的部署重启，20 条全被打死。
+
+**② 前端把 `processStatus === "running"` 映射成「待核对」**
+
+`AutomationPage.tsx:603`。20 条 running 显示成 20 个「待核对」徽章，
+负责人早就说过「只要成功或失败，不要待核对」。
+
+### 修复
+
+| 位置 | 改动 |
+|---|---|
+| `recover_interrupted_runs_on_startup` | 先查商品实际状态：`textDone=True` + 草稿核验一致 + `status∈(ready,published)` → **恢复成 succeeded**；真没做完的才标 failed |
+| `AutomationPage.tsx` | `running` 映射成 `queued`（处理中），不再是「待核对」 |
+| `complete_image_processing` | 捞取范围加 `running`（图片线程跑完后把「等待中」的条目恢复成功） |
+
+### 矛盾的根源（写下来防止再犯）
+
+**`automation_result` 一个字段背了三个含义：**
+
+```
+True    ← 自动化处理刚入仓，待负责人确认
+False   ← 已加入成品仓库（确认完成）
+False   ← 普通手动入仓（从未走自动化）
+```
+
+所以「自动化结果里显示失败 + 成品仓库里好好的」可以同时成立：
+任务记录被打断 ≠ 商品坏掉。以后判断「这件到底处理完没有」，
+**永远以商品本体为准**（status/dvr/rev），任务记录只是台账。
+
+## 刷新页面就杀掉正在处理的商品（2026-12-15，v0.1.110）
+
+负责人：「为什么又失败了能不能行」。
+
+### 现场
+
+```
+16:51:40  run arun_3820bce89a3e1f99872f87c7 创建，27 件
+16:51:43  5 件 start（并行件数=5）
+16:54:29  POST /api/v1/automation-runs/arun_3820.../recover   ← 200 OK
+          5 件全部变成 failed「处理过程中断（服务重启或网络断开）」
+```
+
+**没有任何服务重启** —— 日志里 16:44:35 起服务一直在跑，那 5 件的上游
+请求还在正常返回（`入仓抓到货源` / `类目关键词命中` / `商品图片固化`）。
+
+### 根因
+
+`AutomationPage` 的 useEffect：
+
+```ts
+if (saved.status !== "running") { hydrateRun(saved); return; }
+// running → 调 recover API
+```
+
+只要页面**刷新 / 切页回来 / 重新挂载**，本地 `running` 变 false，
+`latestRunQuery` 拿到服务端 `status === "running"` → **调 `/recover`**。
+
+而 `recover()` 无条件把所有 `running` 条目判成 failed：
+
+```python
+if row.process_status == "running":
+    row.process_status = "failed"
+```
+
+**所以刷新一次页面 = 杀掉一批正在处理的商品。**
+
+### 修法
+
+`recover()` 只判死「真的很久没动静」的 running：
+
+```python
+stale_before = now_ts() - STALE_RUN_SECONDS     # 10 分钟
+if row.process_status == "running" and row.updated_at < stale_before:
+    → failed
+```
+
+正常一件 3-5 分钟，10 分钟没被 touch 才是真卡住。
+`_heal_if_stale` 用的也是这个阈值，保持一致。
+
+### 数据修复
+
+那 27 件（5 件被误杀 + 22 件未开始）已重置成 `queued`，run 状态回到
+`queued`，直接重新点开始处理即可。
+
+## 标题仍是中文 + 图片 404（2026-12-15，v0.1.111）
+
+### 一、为什么标题还是中文
+
+商品 1092（detail 3606984775）：16:55 处理完，标题还是中文，`translation.coverage`
+里明写着 `complete: false`、`missingFields: ["title", ...]`，但**没有任何地方看它**。
+
+根因（两个）：
+
+1. **`pre_save_issues` 在翻译之前就跑完了**。那时 `coverage` 是空 dict，
+   「translation coverage is incomplete」这条校验等于从未执行；翻译之后算出
+   的 coverage 没人验收。
+2. **`text_done` 标记照写**（16:55:33）。下一次处理（16:57）日志就是
+   「文字已处理过，跳过中文清洗与翻译」→ 从此永远跳过翻译，中文标题
+   被一路保存进成品仓库。
+
+修法：翻译合并之后立刻校验 —— 标题仍含汉字就 `errors.unprocessable`
+（「翻译未生效：标题仍是中文，已停止保存」），这一件记失败、可重试，
+绝不静默存成成功。
+
+### 二、图片 404（4 件商品，14 处引用）
+
+全库扫了一遍（749 件未删商品，28017 处图片引用）：
+
+| 商品 | 缺的引用 | 原因 |
+|---|---|---|
+| 408 / 411 / 415 | `products/xxx.png`（各 1~4 处） | png 转 jpg 后 payload 里仍留着 .png 地址 |
+| 1081 | `auto-temp/store-*.jpg`（5 处） | **被别的商品 promote 时删了源文件** |
+
+1081 是根因最值得记的一个：`image_store` 按**内容哈希**存图
+（`store-<digest>.jpg`），同一张图在多个商品间共享文件名。promote 把
+图从临时区搬进成品区时 `source.unlink()` 删了临时区原件 —— 商品 A
+入库删了文件，还在「自动化结果」里的商品 B 仍指着 auto-temp → 404。
+
+修法：
+- `image_upload.promote_to_product_zone` **不再删临时区源文件**（`source.unlink()`
+  已去掉）。删源文件是纯优化，不能以「让别的商品挂图」为代价；真占空间由
+  每日清理按「数据库是否还引用」决定，被引用的自动跳过。
+- 4 件商品的 payload + cover/images 列已就地修正（指向实际存在的文件）。
+
+校验：全库 28017 处图片引用，**缺失 0**；仍指临时区的 44 处全部属于
+「自动化结果（待入库）」的 1081 一件 —— 未入库本来就在临时区，
+入库时才搬，符合设计。已在成品仓库的商品 0 处指向临时区。
+
+### 三、删除成品仓库商品会不会删图
+
+`warehouse_service.delete()` → `_remove_result_files`：只删**本地
+`image_results_dir` 里 ImageJob 的结果文件**（翻译产物），并软删除商品。
+**不动 `/var/www/tk-product-automation/products/` 里的公开图片**。
+
+所以：删除成品仓库的商品**不会**导致别的商品图片找不到；
+代价是成品区文件不会自动回收（磁盘只增不减）。

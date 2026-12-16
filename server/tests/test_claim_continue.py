@@ -62,8 +62,18 @@ def _setup(count: int, statuses: list[str]):
         db.close()
 
 
-def test_continue_only_requeues_pending():
-    """100 件失败 + 400 件待处理 → 继续只排那 400 件。"""
+def test_continue_requeues_pending_and_failed():
+    """pending + failed 都续跑，ok 跳过（2026-12-11 负责人口径）。
+
+    负责人原话：「批次里面如果成功覆盖的就会打上标记，而失败和没有开始
+    覆盖的都没有，下次继续恢复任务的时候就会把前面失败的和没有做完的
+    全部弄完」。
+
+    旧口径只捡 pending，failed 一律不碰 —— 那 3 件「结果未知」永远卡住，
+    用户得手工去采集箱一条条认。现在 failed 也续跑，安全性靠
+    `carrier_id` 保证：载体已经建出来的那件直接复用草稿重新覆盖，
+    不会再复制出第二份。
+    """
     account_id, batch_id = _setup(5, ["failed", "failed", "pending", "pending", "ok"])
 
     db = SessionLocal()
@@ -72,18 +82,45 @@ def test_continue_only_requeues_pending():
         db.commit()
         assert new_batch.id != batch_id
         assert new_batch.status == "pending"
-        # 只有 2 件 pending 会被带上（failed 和 ok 都不带）
-        assert sorted(new_batch.detail_ids) == ["3", "4"]
+        # 2 件 failed + 2 件 pending 都带上，只有 ok 跳过
+        assert sorted(new_batch.detail_ids) == ["1", "2", "3", "4"]
         items = batch_service.items_of(db, new_batch.id)
-        assert len(items) == 2
+        assert len(items) == 4
         assert {item.status for item in items} == {"pending"}
     finally:
         db.close()
 
 
-def test_continue_rejects_when_nothing_pending():
-    """全部已成功/结果未知时，不能建一个空任务。"""
-    account_id, batch_id = _setup(3, ["ok", "failed", "failed"])
+def test_continue_carries_carrier_ids_for_reuse():
+    """已建出载体的件，续跑要把 carrier_id 带过去复用（不重建）。"""
+    account_id, batch_id = _setup(3, ["pending", "pending", "ok"])
+
+    db = SessionLocal()
+    try:
+        # 第 1 件已经建出载体、只是没覆盖成功
+        row = (db.query(BatchItem)
+               .filter(BatchItem.batch_id == batch_id,
+                       BatchItem.detail_id == "1").one())
+        row.carrier_id = 3600115237
+        row.carrier_stage = "built"
+        db.commit()
+
+        new_batch = claim_job_service.continue_job(db, batch_id, account_id)
+        db.commit()
+        # 复用清单进了新批次的 request
+        reuse = (new_batch.settings or {}).get("request", {}).get("reuseCarriers") or {}
+        assert reuse.get("1") == 3600115237
+        # 新批次的行也带上了载体 ID（否则再断一次又丢）
+        items = {item.detail_id: item for item in batch_service.items_of(db, new_batch.id)}
+        assert items["1"].carrier_id == 3600115237
+        assert items["1"].carrier_stage == "built"
+    finally:
+        db.close()
+
+
+def test_continue_rejects_when_all_succeeded():
+    """全部已成功时才拒绝，不能建一个空任务。"""
+    account_id, batch_id = _setup(2, ["ok", "ok"])
 
     db = SessionLocal()
     try:

@@ -134,8 +134,22 @@ export function SourceLinkCard({ product, onSaved }: SourceLinkCardProps) {
     setChecking(true);
     setError(null);
     try {
+      // ## 2026-12-05：必须按当前商品过滤，不能拉全库
+      //
+      // 原来传的是 `{ live: 1, limit: 2000 }` —— 为了核对**一件**商品的货源，
+      // 让后端把**全库 2000 件**逐件调妙手反查（有 0.9 秒节流，约 30 分钟）。
+      //
+      // 现场事故：负责人打开若干商品详情页，每个页面触发一次这个请求，
+      // 后端 40 个 AnyIO 工作线程全部卡在 `warehouse.py:322 source_links`
+      // → `source_link.py check_payload_source` → `miaoshou.py common_box_list`，
+      // 内存涨到 4.7 GB（50.9%），uvicorn 完全不再响应任何请求，
+      // 软件表现为「打不开」。
+      //
+      // 日志里这个接口的历史慢请求：631 秒 / 756 秒 / 714 秒 / 363 秒。
+      //
+      // 现在只查当前这一件：后端 supports `productId` 过滤，limit=1 即可。
       const result = await api.get<{ rows: CheckResult[] }>("/warehouse/source-links", {
-        query: { live: 1, limit: 2000 },
+        query: { live: 1, limit: 1, productId: product.id },
       });
       const hit = (result.rows ?? []).find(
         (row) => String((row as unknown as { productId: number }).productId) === String(product.id),

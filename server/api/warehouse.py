@@ -96,7 +96,24 @@ class ConfirmSaveRequest(CamelModel):
 
 
 
+# 实时核验（live=1）单次最多查多少件。每件要调一次妙手并节流 0.9 秒，
+# 30 件 ≈ 27 秒，是「用户愿意等」和「别把服务器拖死」的折中。
+# 2026-12-05 事故：前端把 limit=2000 + live=1 当单件校验用，
+# 40 个工作线程全卡在循环里，内存 4.7 GB，服务完全无响应。
+LIVE_CHECK_MAX = 30
+
+# 仓库列表单页上限：**保持 1000**（负责人 2026-12-15：「我要全选然后认领采集箱，
+# 怎么可能别选 1000」）。之前一度收到 200，被否了 —— 跨页全选会让操作变麻烦。
+#
+# 事实仍要记在案：pageSize=1000 一请求 0.93~1.0 秒（706 行 × 6 个 JSON 列
+# 在 psycopg 里 json.loads 4278 次，C 层解码 GIL 不释放；serialize 706 次；
+# FastAPI 编码），单进程 uvicorn 的这段时间事件循环拿不到 GIL，别的请求一起慢。
+# 所以「1000 可用」和「不拖慢别人」要同时满足的话，得把这段重活移出主进程/降下来，
+# 不是把入口关掉。详见 docs/features/warehouse/slow-loading-2026-12-15.md。
+PAGE_SIZE_HARD_CAP = 1000
+
 router = APIRouter(
+
     prefix="/warehouse",
     tags=["成品仓库"],
     # 仓库所有写接口要求老师以上；成员保留 GET 与预览类只读操作。
@@ -124,6 +141,8 @@ def list_warehouse(
     sort: str = "savedDesc",
 ) -> dict[str, Any]:
     claimed_flag = None if claimed in (None, "") else parse_bool(claimed, "claimed")
+    # 单页条数硬上限，理由见 PAGE_SIZE_HARD_CAP（pageSize=1000 会把事件循环卡 1 秒）。
+    pageSize = min(pageSize, PAGE_SIZE_HARD_CAP)
     return warehouse_service.list_products(
         db, page=page, page_size=pageSize, category_id=categoryId, cid=cid,
         group_id=groupId, group=group, q=q, account_id=accountId, status=status,
@@ -285,11 +304,27 @@ def source_item_ids(db: DbSession, operator: OperatorDep,
 def source_links(db: DbSession, operator: OperatorDep,
                  status: str | None = None,
                  live: int = 0,
-                 limit: int = 500) -> dict[str, Any]:
+                 limit: int = 500,
+                 productId: int | None = None) -> dict[str, Any]:
     """扫出所有成品仓商品的货源链接状态。
 
     `live=1` 时逐件调妙手反查确认（有 0.9s 节流，500 件约 8 分钟，
     只适合小批量核对）；默认只做本地格式检查（零请求）。
+
+    ## `productId`：单件校验通道（2026-12-05）
+
+    商品详情页的「货源链接」卡片会**每次打开都自动核验一次**。它原来传
+    `live=1&limit=2000` —— 为了核对一件商品，让后端把全库 2000 件逐件
+    调妙手（0.9 秒节流 ≈ 30 分钟）。
+
+    现场事故：负责人开了若干商品详情页，后端 40 个 AnyIO 工作线程全部卡在
+    本函数的循环里（`common_box_list` 上游调用），内存涨到 4.7 GB / 50.9%，
+    uvicorn 不再响应任何请求，软件表现「打不开」。
+
+    日志里这个接口的历史慢请求：631s / 756s / 714s / 363s —— 都是被当成
+    「单件校验」用了，实际干了全库扫描。
+
+    现在：传 `productId` 就只查这一件，`limit` 无关。
 
     学员看不到货源链接 —— 那是采购侧信息，与 `group_access` 的口径一致：
     受限分组的商品学员连商品本身都看不到。
@@ -302,6 +337,14 @@ def source_links(db: DbSession, operator: OperatorDep,
 
     wanted = str(status or "").strip()
     capped = max(1, min(int(limit or 500), 2000))
+    # `live=1` 时每件要调一次妙手（0.9 秒节流）。上限 30 件（≈27 秒），
+    # 超过就明确拒绝并提示改用本地检查 —— 不能再让人一键触发 2000 次上游调用。
+    # 2026-12-05 事故：limit=2000 + live=1 把 40 个工作线程全卡死、内存 4.7 GB。
+    if live and productId is None and capped > LIVE_CHECK_MAX:
+        raise errors.validation(
+            f"实时核验一次最多 {LIVE_CHECK_MAX} 件（每件约 0.9 秒），"
+            f"请缩小范围或改用本地检查（去掉 live 参数）",
+            field="limit", value=capped)
     client = None
     if live:
         try:
@@ -316,6 +359,9 @@ def source_links(db: DbSession, operator: OperatorDep,
     try:
         query = warehouse_service.active_query(db).filter(
             Product.status == "ready").order_by(Product.id.asc())
+        # 单件校验：前端商品详情页每次打开都调，绝不能退化成全库扫描。
+        if productId is not None:
+            query = query.filter(Product.id == int(productId))
         for product in query.limit(capped).all():
             checked = source_link_service.check_payload_source(
                 product.payload, client=client if live else None)

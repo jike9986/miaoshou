@@ -37,6 +37,22 @@ FILES = [
     ("services/image_review_service.py",    "services/image_review_service.py"),
     ("services/readback_check.py",          "services/readback_check.py"),
     ("services/pre_save_check.py",          "services/pre_save_check.py"),
+    # 图片合规闸门（2026-12-08）：详情图闸门 + 品牌/平台/绝对化词库。
+    #
+    # 这个文件一直没在清单里。这次改了「详情图 OCR 闸门」和「OCR 失败阻断」，
+    # 不部署的话线上仍是旧逻辑 —— 症状是「本地拦住、线上照旧放过」，
+    # 和 word_service 一样是清单守卫该抓的东西。守卫这次抓出来了。
+    ("services/gate_service.py",             "services/gate_service.py"),
+    # 认领断点续跑（2026-12-11）：batch_items 新增 carrier_id / carrier_stage。
+    #
+    # 不加进清单的后果：线上模型还是旧的定义，续跑时 `BatchItem` 没有
+    # carrier_id 属性，读它会 AttributeError；更糟的是模型与库不一致看不出来，
+    # 表现为「续跑永远从头建载体」，采集箱继续被空壳灌满。
+    ("models/batch.py",                      "models/batch.py"),
+    # 认领续跑的迁移（2026-12-11）：给 batch_items 加 carrier_id / carrier_stage。
+    # 服务器上是真跑 alembic 的，不传这个文件 = 线上表缺列 = 续跑直接报错。
+    ("migrations/versions/20261211_0001_carrier_resume.py",
+     "migrations/versions/20261211_0001_carrier_resume.py"),
     # 上游客户端与货源链接（2026-12-01 补）。
     #
     # `services/miaoshou.py` 一直不在清单里 —— 它装着 Pacer 节流、熔断、
@@ -48,6 +64,10 @@ FILES = [
     ("services/claim_job_service.py",        "services/claim_job_service.py"),
     ("services/warehouse_service.py",       "services/warehouse_service.py"),
     ("services/product_service.py",         "services/product_service.py"),
+    # 标题词库（2026-12-07）：跨境 / 区域风格词加进 SEED_WORDS。
+    # 之前一直没在清单里 —— 改词库不部署，服务器上还是旧词表，
+    # 表现是「本地改了没用、线上照样漏词」。清单守卫这次抓出来了。
+    ("services/word_service.py",            "services/word_service.py"),
     ("api/sync.py",                         "api/sync.py"),
     # 账号解绑端点（2026-12-01）：学员删自己绑定的妙手账号。
     # 原来只有 AdminDep 的 DELETE，学员 403；新加的 /binding 端点在 auth.py。

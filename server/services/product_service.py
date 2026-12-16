@@ -384,13 +384,146 @@ def process_price(payload: Mapping[str, Any], *, template: Mapping[str, Any] | N
 # 已知类目 cid → 中文名。上游详情只给 cid 不给名字时用它兜底，
 # 否则重量/包裹规格会一律按默认「鞋 1.2kg」判定（轮滑鞋 1.5kg 会被误拦）。
 KNOWN_CATEGORY_NAMES: dict[str, str] = {
-    "603171": "运动鞋",
+    # 2026-12-15：603171 是「舞鞋」（Kasut Menari）—— 妙手类目树里
+    # 运动鞋(834696) 的**第一个孩子**就是它；原来这里写成「运动鞋」是把
+    # 父级名写到了子类目上，界面看着像运动鞋、妙手那边其实是舞鞋。
+    "603171": "舞鞋",
     # 603751 的正确名字是「跑步鞋」（本地类目表 name_cn）
     # 之前写成「鞋子」，导致卡片右下角显示的不是平台类目名。
     "603751": "跑步鞋",
     "836488": "轮滑鞋与溜冰鞋",
     "1000584": "运动拖鞋",
 }
+
+# 妙手类目树里有一批叶子的 nameChinese 本身就是英文（name_cn == name）——
+# 2026-12-15 实测 **111 个**（水果类、家居类、Inline & Roller Skating…）。
+# 卡片右下角直接显示 name_cn 就是英文，负责人：「你这个都要显示中文啊」。
+# 这张表只在**展示层**用（不改 categories/products 表里的真值 ——
+# 类目树同步时妙手会把 name_cn 重新写回英文）。
+# 键 = 妙手给的 name_cn（英文名），值 = 中文展示名。
+CATEGORY_CN_DISPLAY: dict[str, str] = {
+    "Hand Sanitizers": "免洗洗手液",
+    "Apples, Salak & Pears": "苹果、蛇皮果和梨",
+    "Bananas": "香蕉",
+    "Citrus": "柑橘",
+    "Grapes": "葡萄",
+    "Melons": "瓜类",
+    "Mango": "芒果",
+    "Lychee & Rambutan": "荔枝与红毛丹",
+    "Durian": "榴莲",
+    "Avocado": "牛油果",
+    "Dragon Fruit": "火龙果",
+    "Mangosteen": "山竹",
+    "Jujube": "枣",
+    "Berries": "莓果",
+    "Peach": "桃",
+    "Plum": "李子",
+    "Kiwi": "猕猴桃",
+    "Coconut": "椰子",
+    "Pineapple": "菠萝",
+    "Papaya": "木瓜",
+    "Longan": "龙眼",
+    "Wax Apple": "莲雾",
+    "Jackfruit": "菠萝蜜",
+    "Passion Fruit": "百香果",
+    "Guava": "番石榴",
+    "Star Fruit": "杨桃",
+    "Pomegranate": "石榴",
+    "Persimmon": "柿子",
+    "Cherries": "樱桃",
+    "Figs": "无花果",
+    "Others (Fruits)": "其他水果",
+    "Trade-in": "以旧换新",
+    "Herbal Supplements": "草本保健品",
+    "Blind box": "盲盒",
+    "DVDs": "DVD 光盘",
+    "VHS": "VHS 录像带",
+    "Baking Tins & Molds": "烘焙模具",
+    "Specialty Kitchen Utensils": "特色厨具",
+    "Kitchen Linens": "厨房布艺",
+    "Carpets & Rugs": "地毯",
+    "Moth, Mold & Damp Proofing": "防蛀防霉防潮用品",
+    "Rain Shoes & Covers": "雨鞋与鞋套",
+    "Pants": "长裤",
+    "Women's Suits": "女士西装套装",
+    "Palazzo Pants": "阔腿裤",
+    "Men's Boots": "男靴",
+    "Men's Crossbody & Shoulder Bags": "男式斜挎包与单肩包",
+    "Men's Wallets": "男式钱包",
+    "Men's Clutches": "男式手拿包",
+    "Women's Crossbody & Shoulder Bags": "女式斜挎包与单肩包",
+    "Women's Clutches & Wristlets": "女式手拿包与手腕包",
+    "Foot Treatments & Remedies": "足部护理用品",
+    "Contact Lens Care Accessories": "隐形眼镜护理配件",
+    "Intimate Washes & Wipes": "私处清洁与湿巾",
+    "Pads, Liners & Protectors": "护垫与防护用品",
+    "Hair Color": "染发",
+    "BB & CC Creams": "BB霜与CC霜",
+    "Makeup Fixing Spray": "定妆喷雾",
+    "Blush": "腮红",
+    "Equestrian": "马术用品",
+    "Gym Bags": "健身包",
+    "Sports Outerwear": "运动外套",
+    "Cushions & Accessories": "坐垫及配件",
+    "Hair Styling Tools": "美发造型工具",
+    "Fashion Watch Accessories": "时尚手表配件",
+    "Duvets & Sets": "被子与套装",
+    "Bedspreads & Coverlets": "床罩与床盖",
+    "Duvet Covers & Sets": "被套与套装",
+    "Childrens' Bedding": "儿童床品",
+    "Shirts & Vests": "衬衫与背心",
+    "Sweaters & Hoodies": "毛衣与连帽衫",
+    "Sweaters": "毛衣",
+    "Training & Behavior Aids": "训练与行为辅助用品",
+    "Hair Removal Devices": "脱毛仪",
+    "CPU": "处理器",
+    "Desk Organizers & Accessories": "桌面收纳与配件",
+    "Deodorizing Sprays & Colognes": "除味喷雾与古龙水",
+    "Pajamas & Loungewear": "睡衣与家居服",
+    "Hair Extensions & Wigs Accessories": "接发与假发配件",
+    "Swim shorts & trunks": "泳裤",
+    "Swimdresses": "泳装裙",
+    "Manual Transmission Motorcycles": "手动挡摩托车",
+    "Automatic Transmission Motorcycles": "自动挡摩托车",
+    "Electric Motorcycles": "电动摩托车",
+    "Refrigerator Magnets": "冰箱贴",
+    "Cards & Card Stock": "卡片与卡纸",
+    "Nutrition & Health Care Supplies": "营养与保健用品",
+    "Kitchen Scales": "厨房秤",
+    "Body Sunscreen": "身体防晒",
+    "Menstrual Cups & Discs": "月经杯与月经盘",
+    "Soda Makers": "苏打水机",
+    "Ice Makers": "制冰机",
+    "Air Cooler": "冷风扇",
+    "Micro SD Cards": "Micro SD 存储卡",
+    "Gaming Furniture": "电竞家具",
+    "Fresh Flowers": "鲜花",
+    "Wedding Shoes": "婚鞋",
+    "Toll Readers": "收费站读卡器",
+    "Women's Fanny Packs & Belt Bags": "女式腰包与腰带包",
+    "Men's Tote Bags": "男式托特包",
+    "Men's Briefcases": "男式公文包",
+    "Fashion Gloves": "时尚手套",
+    "Cuff Links, Shirt Studs & Tie Clips": "袖扣、衬衫扣与领带夹",
+    "Keychains": "钥匙扣",
+    "Action Cameras & Accessories": "运动相机及配件",
+    "GPS, Finders & Accessories": "GPS、定位器及配件",
+    "Interior Moldings": "室内装饰线条",
+    "Inline & Roller Skating": "直排轮滑鞋",
+    "Tanning": "美黑",
+    "Hair Oils & Treatments": "护发精油与护理",
+    "CD": "CD 光盘",
+}
+
+
+def category_cn_display(name: str) -> str:
+    """类目展示名：含中文原样返回；纯英文的用 CATEGORY_CN_DISPLAY 换成中文。"""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return text
+    return CATEGORY_CN_DISPLAY.get(text, text)
 
 
 
@@ -438,7 +571,9 @@ def category_label(info: Mapping[str, Any]) -> str:
     name = first_text(info.get("categoryName"), info.get("cidName"))
     cid = str(info.get("cid") or "").strip()
     if name_cn or name:
-        return name_cn or name
+        # 妙手有一批叶子的中文名本身就是英文（name_cn == name），
+        # 展示前过一遍中文映射表（2026-12-15「都要显示中文」）。
+        return category_cn_display(name_cn or name)
     known = KNOWN_CATEGORY_NAMES.get(cid)
     if known:
         return known
@@ -448,7 +583,7 @@ def category_label(info: Mapping[str, Any]) -> str:
     if cid:
         name_from_db = _category_name_from_db(cid)
         if name_from_db:
-            return name_from_db
+            return category_cn_display(name_from_db)
     return f"类目 {cid}" if cid else "未分类"
 
 

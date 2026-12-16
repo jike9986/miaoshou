@@ -97,7 +97,36 @@ _GLOBAL_IMAGE_TASK_SLOTS = threading.BoundedSemaphore(20)
 # 全服务器同时处理的商品件数（2026-11-28 由 3 提到 5）。
 # 一件同步部分约 5 秒（写回妙手占 51%），主要是网络等待，5 件并发
 # 不会压垮 4 核；再高容易把妙手接口打到限流。
-_PROCESS_SLOTS = threading.BoundedSemaphore(8)
+# 全服务器同时处理的商品件数上限。
+#
+# ## 2026-12-05：从固定 8 改成「按核数算」
+#
+# 原来写死 8，注释理由是「一件同步部分约 5 秒（写回妙手占 51%），
+# 主要是网络等待」。**这个假设是错的** —— 实测分阶段耗时：
+#
+#     总 188 秒 = 拉详情 0.7s + 图片固化 5.6s + OCR 139s + 写回
+#     总 361 秒 = 拉详情 0.6s + 图片固化 12s  + OCR 285s + 写回
+#
+# OCR 占 74~79%，是**纯 CPU 计算**，不是网络等待。网络等待可以 100 并发，
+# CPU 计算只能「核数减一」个并发 —— 否则抢 CPU、缓存失效，单张从 0.4 秒
+# 退化到 1.9 秒，越并越慢。
+#
+# 现场事故（2026-12-05 17:20）：8 件并发 × 每件 1 个 OCR 子进程 × 每进程
+# 19 个 onnxruntime 线程 = 152 线程抢 4 核（超卖 38 倍），load average 26.96，
+# CPU 92.4% us / 0% id。前端 300 秒超时后重试，又把 8 个名额重新占满，
+# 数据库连接池（50）被占干，所有 API 等 30 秒超时 —— 最后连 SSH 都连不上。
+#
+# 现在：`max(2, 核数 - 1)`，给 API / SSH / 数据库留一个核。
+# 4 核 → 3 个商品并发。配合 OCR 单线程（见 image_review_service._ocr_thread_limit），
+# 3 个进程 × 1 线程 = 3 线程，不再超卖。
+def _process_slots_limit() -> int:
+    import os as _os
+
+    cores = _os.cpu_count() or 4
+    return max(2, int(_os.environ.get("AOHUANG_PROCESS_SLOTS", "") or (cores - 1)))
+
+
+_PROCESS_SLOTS = threading.BoundedSemaphore(_process_slots_limit())
 
 # 2026-12-01 由 5 提到 8。
 #
@@ -913,13 +942,33 @@ def _run_image_translation(job: dict[str, Any]) -> None:
                 state["reason"] = str(result["reason"])[:300]
             row.automation_images = dict(state)
             db.commit()
-            if state["failed"]:
+            # ## 单张失败不再作废整件（2026-12-05）
+            #
+            # 原来这里一命中就 raise，与下面 2026-11-26 写下的口径**直接矛盾**：
+            # 下面明确写着「ready 的照常写回，失败的记进 state 让界面显示
+            # 'N 张未完成'」，而这里却在写回之前就把整件枪毙了。
+            #
+            # 现场代价（2026-12-05 100 件批次）：3 件报
+            # 「图片翻译没有返回可核对的任务」，实际数据是
+            #     requested=24 submitted=24 failed=1
+            # —— 24 张里成了 23 张，只因 1 张失败，整件判成待复核，
+            # 已经翻好的 23 张白花钱、白等待，还得人工重跑整件。
+            #
+            # 现在：记住失败原因，继续往下走。真正需要拦的只有
+            # 「一张都没提交成功」（下面的 job_ids 判据）和「任务归属变了」。
+            if state["failed"] and not state["submitted"]:
                 raise errors.AppError(
                     "IMAGE_FAILED",
                     state.get("reason") or "部分图片未能提交翻译，请核对后重试",
                     status=409)
         job_ids = list(dict.fromkeys(job_ids))
-        if state["requested"] and not job_ids:
+        # 只有在「一张都没提交成功」时才拦（2026-12-05）。
+        #
+        # 原来判 `state["requested"] and not job_ids`：requested 是**尝试**张数，
+        # 只要尝试过就算有值。24 张里 23 张成功、1 张失败时 job_ids 是 23 条，
+        # 不会误伤；但如果全部 24 张都在提交阶段失败，就该拦下。
+        # 用 submitted（真正提交成功的张数）判断才准确。
+        if state["requested"] and not state["submitted"] and not job_ids:
             raise errors.AppError("IMAGE_FAILED", "图片翻译没有返回可核对的任务", status=409)
         deadline = time.monotonic() + 480
         while job_ids:

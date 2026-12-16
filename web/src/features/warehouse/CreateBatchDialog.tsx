@@ -59,7 +59,9 @@ export function CreateBatchDialog({
   const createBatch = useCreateBatch();
   const templatesQuery = useTemplates(open);
   const groupsQuery = useGroups(open);
-  const shopsQuery = useShops(accountId, { enabled: open });
+  // 打开建批对话框时回源（2026-12-11）：新开的店铺要能立刻选到。
+  // 展示路径上的异步请求，不影响提交耗时。
+  const shopsQuery = useShops(accountId, { enabled: open, refresh: open });
 
   const [template, setTemplate] = useState("");
   const [language, setLanguage] = useState("");

@@ -28,12 +28,23 @@ from core import errors
 from core.constants import MAIN_IMAGE_LIMIT
 from core.utils import product_key
 from models.product import Product
+
+# 详情图闸门一次最多检查几张。
+# 详情图在妙手里最多能挂几十张，OCR 是 CPU 密集的：一次入仓全跑一遍会明显
+# 拖慢主流程。取 24 是实测的折中（绝大多数商品详情图 ≤ 20 张，能全覆盖）。
+# 超出的部分仍由 `select_translatable_images` 的既有逻辑处理。
+DETAIL_GATE_LIMIT = 24
+
 from services import image_review_service, product_service, transform_service
 
 # 三条消息照抄老版措辞：用户和客服都认这几句话，换一种说法等于让排障重新开始。
 TITLE_REVIEW_MESSAGE = "标题清理后仍需要人工复核，已停止保存"
 IMAGE_REVIEW_MESSAGE = "主图分类需要人工复核，已停止保存"
 IMAGE_ALL_REMOVED_MESSAGE = "清理后主图会全部被删掉，已停止保存"
+# 详情图没核验过就上架，是违规图混进店铺的主要通道（2026-12-08）。
+DETAIL_IMAGE_REVIEW_MESSAGE = (
+    "详情图没能完成 OCR 核验（OCR 不可用或部分图取不到），已停止保存；"
+    "确认可以跳过核验请勾选「已确认图片」后重试")
 
 
 def _as_item(info: Any) -> Mapping[str, Any]:
@@ -172,12 +183,86 @@ def main_image_gate(info: Any, *, allow_review: bool = False,
     }
 
 
+def detail_image_gate(info: Any, *, limit: int = DETAIL_GATE_LIMIT,
+                      retry: bool = False) -> dict[str, Any]:
+    """详情图 OCR 闸门：把判为 remove 的详情图从 `notes` 里摘掉。
+
+    ## 为什么需要这道闸（2026-12-08 实测）
+
+    原来只有 `main_image_gate` 会真正删图（`_drop_main_images` 改 `imgUrls`），
+    详情图虽然也在 `select_translatable_images` 里跑了 OCR，但那里的 `remove`
+    **只表示「不提交翻译」**，原图仍留在商品里。
+
+    现场证据（生产库 id=466 Csupershop，详情图 8 张）：
+
+        🔴remove  疑似厂家宣传：ODM
+        🔴remove  疑似厂家宣传：ODM
+
+    这两张判了 remove 的图至今挂在商品上，会跟着上架。
+    负责人「产品上架店铺一直违规」的直接原因之一就在这里。
+
+    另外详情图里的中文图、1688 水印图同理 —— 判了 remove 却没人删。
+
+    返回 {removeUrls, imageCount, warnings, rows}。`removeUrls` 由调用方
+    从 `notes` HTML 里删（`warehouse_service._drop_detail_images`）。
+    """
+    from services import image_review_service, pre_save_check
+
+    notes = ""
+    if isinstance(info, dict):
+        notes = str(info.get("notes") or "")
+    elif hasattr(info, "get"):
+        notes = str(info.get("notes") or "")
+    urls = pre_save_check.extract_detail_image_urls(notes)
+    if not urls:
+        return {"removeUrls": [], "imageCount": 0, "rows": [], "warnings": []}
+
+    # 详情图可能几十张，闸门只认前 limit 张：OCR 是 CPU 密集的，
+    # 一次入仓把 50 张全跑一遍会拖慢主流程。超出的部分留给
+    # select_translatable_images 的既有逻辑（那里本来就会跑）。
+    target = urls[:limit]
+    warnings: list[str] = []
+    if len(urls) > limit:
+        warnings.append(f"详情图共 {len(urls)} 张，闸门只检查前 {limit} 张")
+
+    try:
+        rows = image_review_service.analyze(target, limit=len(target), retry=retry)
+    except Exception as exc:  # noqa: BLE001
+        # ## OCR 失败必须阻断，不能静默放行（2026-12-08 负责人口径）
+        #
+        # 负责人原话：「OCR 一挂就不能处理啊」。
+        #
+        # 原来这里 return 空 removeUrls + 一条 warning，等于「没查出问题 = 没问题」
+        # —— 图根本没被看过就上架了，这正是违规图混进去的通道之一。
+        # 现在按 `error=True` 返回，由 `pre_save_gate` 转成 block，
+        # 调用方可用 `allow_image_review=True` 显式放行（人工确认过）。
+        return {"removeUrls": [], "imageCount": len(urls), "rows": [],
+                "error": True,
+                "warnings": [f"详情图 OCR 不可用，无法确认图是否合规：{exc}"]}
+
+    # 任一行 error（单图取不到/超时）同样算「没确认过」：不能因为 9 张里
+    # 8 张正常就认为第 9 张也没问题。
+    failed = [row for row in rows if row.get("error")]
+    if failed:
+        return {"removeUrls": [], "imageCount": len(urls), "rows": rows,
+                "error": True,
+                "warnings": [f"详情图有 {len(failed)} 张 OCR 失败，无法确认是否合规"]}
+
+    remove_urls = [str(row.get("url") or "") for row in rows
+                   if str(row.get("action") or "") == "remove"]
+    remove_urls = [u for u in remove_urls if u]
+    if remove_urls:
+        warnings.append(f"详情图检出 {len(remove_urls)} 张违规图，已自动剔除")
+    return {"removeUrls": remove_urls, "imageCount": len(urls),
+            "rows": rows, "warnings": warnings}
+
+
 def pre_save_gate(db: Any, info: Any, *, allow_title_review: bool = False,
                   allow_image_review: bool = False, skip_images: bool = False,
                   retry_ocr: bool = False) -> dict[str, Any]:
-    """合并两道闸门。
+    """合并三道闸门（标题 / 主图 / 详情图）。
 
-    返回 {ok, blocks: [{gate, message}], warnings: [...], title, images}
+    返回 {ok, blocks: [{gate, message}], warnings: [...], title, images, detail}
 
     blocks 只收真正阻断的项，调用方拿它决定「拒绝入仓」；warnings 收「放行了
     但你该知道」的项（比如 allow_* 放行后仍然存在的复核词、OCR 漏行）。
@@ -188,8 +273,12 @@ def pre_save_gate(db: Any, info: Any, *, allow_title_review: bool = False,
         images = {"blocked": False, "removeIndexes": [], "needsReview": [],
                   "message": "", "reason": "", "imageCount": 0, "keptCount": 0,
                   "rows": [], "warnings": [], "skipped": True}
+        detail = {"removeUrls": [], "imageCount": 0, "rows": [], "warnings": [],
+                  "skipped": True}
     else:
         images = main_image_gate(info, allow_review=allow_image_review, retry=retry_ocr)
+        detail = detail_image_gate(info, retry=retry_ocr)
+
 
     blocks: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -206,6 +295,16 @@ def pre_save_gate(db: Any, info: Any, *, allow_title_review: bool = False,
                         + "、".join(str(row["index"]) for row in images["needsReview"])
                         + " 张")
 
+    # 详情图 OCR 没确认过 → 阻断（除非调用方显式 allow_image_review）。
+    # 理由同主图闸门：没看过不等于没问题。`allow_image_review=True` 是
+    # 运营确认「这些我看过了」之后才用的放行开关。
+    if (detail or {}).get("error"):
+        if allow_image_review:
+            warnings.append("详情图 OCR 不可用（已确认放行，图未核验）")
+        else:
+            blocks.append({"gate": "detailImageReview",
+                           "message": DETAIL_IMAGE_REVIEW_MESSAGE})
+
     # transform_service 自己产出的告警已经是完整句子，有的还以「标题」开头；
     # 一律加前缀会得到「标题：标题命中需复核词」，看着像程序拼错了。
     def _tag(prefix: str, text: Any) -> str:
@@ -214,9 +313,10 @@ def pre_save_gate(db: Any, info: Any, *, allow_title_review: bool = False,
 
     warnings.extend(_tag("标题", text) for text in title.get("warnings") or [])
     warnings.extend(_tag("主图", text) for text in images.get("warnings") or [])
+    warnings.extend(_tag("详情图", text) for text in (detail or {}).get("warnings") or [])
 
     return {"ok": not blocks, "blocks": blocks, "warnings": warnings,
-            "title": title, "images": images}
+            "title": title, "images": images, "detail": detail}
 
 
 def load_info(db: Any, *, warehouse_id: Any = None, detail_id: Any = None,

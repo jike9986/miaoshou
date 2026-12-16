@@ -444,7 +444,9 @@ export function AutomationPage() {
   const createRunMutation = useCreateAutomationRun();
   // 查找该妙手账号最近的任务，不按当前店铺过滤；任务恢复后沿用它自己的目标店铺。
   const latestRunQuery = useLatestAutomationRun(status?.accountId ?? null, null, connected);
-  const shopsQuery = useShops(status?.accountId, { enabled: connected });
+  // 进入自动化页时回源（2026-12-11）：新开的店铺要能立刻选到。
+  const shopsQuery = useShops(status?.accountId, { enabled: connected, refresh: connected });
+
   const recoverRunMutation = useRecoverAutomationRun();
   const startRunItemMutation = useStartAutomationRunItem();
   const recordProcessMutation = useAutomationRunProcessResult();
@@ -596,11 +598,23 @@ export function AutomationPage() {
     let imageDone = 0;
     let textDone = 0;
     for (const item of saved.items) {
+      // ## `processStatus === "running"` 不是「待核对」（2026-12-14）
+      //
+      // 负责人：「为什么会显示待核对我不是之前就说了只显示失败或者成功吗，
+      // 自动化结果里面都显示出来了」。
+      //
+      // 原来这里把 `running` 映射成 `needs_review`（待核对徽章）。
+      // 但 2026-12-14 起，主流程发现图片还没跑完时会把条目留成 running
+      //（原因写「图片处理中，等待完成」）—— 那是**正常中间态**，不是要人
+      // 核对的东西。映射成待核对 → 一屏 20 件全是「待核对」，看着像全挂了。
+      //
+      // running 现在落到 `queued`（处理中）：等图片线程跑完，
+      // 后端 `complete_image_processing` 会把它恢复成 succeeded。
+      // 真正需要人看的是 needs_review（图片跑完但有失败张数）。
       const stage: ItemStage = item.processStatus === "failed" || item.publishStatus === "failed" ? "failed"
         : item.processStatus === "needs_review" || item.publishStatus === "needs_review" || item.publishStatus === "running" ? "needs_review"
-          : item.processStatus === "running" ? "needs_review"
-            : item.processStatus === "succeeded" ? "done"
-              : "queued";
+          : item.processStatus === "succeeded" ? "done"
+            : "queued";
       nextStages[item.key] = stage;
       if (stage === "done" || stage === "failed" || stage === "needs_review") done += 1;
       if (stage === "failed") failed += 1;

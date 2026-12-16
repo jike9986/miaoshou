@@ -102,6 +102,59 @@ SEASON_VALUE_IDS = {
     "musim sejuk": "1001163",
     "semua musim": "1005840",
 }
+# 中文原文（翻译前）也认；四季/全季节都归 semua musim。
+_SEASON_NAME_CN = {
+    "春季": "musim bunga", "春天": "musim bunga",
+    "夏季": "musim panas", "夏天": "musim panas",
+    "秋季": "musim luruh", "秋天": "musim luruh",
+    "冬季": "musim sejuk", "冬天": "musim sejuk",
+    "四季": "semua musim", "全季节": "semua musim", "全年": "semua musim",
+}
+
+
+def season_option_id(name: Any) -> str:
+    """季节「属性值名」→ 妙手的枚举 valueId。
+
+    2026-12-16 现场：翻译把「秋季」翻成 **Musim Luluh**（正确是 Musim Luruh），
+    旧表只认 musim luruh 的不完全匹配 → valueId 留空 → 妙手报
+    「产品属性【季节】不支持自定义输入」。
+    所以除了精确名，还按最近邻兜底（difflib，0.72 以上算同一个）。
+    """
+    text = str(name or "").strip().casefold()
+    if not text:
+        return ""
+    if text in SEASON_VALUE_IDS:
+        return SEASON_VALUE_IDS[text]
+    mapped_cn = _SEASON_NAME_CN.get(text)
+    if mapped_cn:
+        return SEASON_VALUE_IDS[mapped_cn]
+    import difflib
+
+    close = difflib.get_close_matches(text, list(SEASON_VALUE_IDS), n=1, cutoff=0.72)
+    return SEASON_VALUE_IDS[close[0]] if close else ""
+
+
+def normalize_season_attributes(payload: Any) -> int:
+    """把「季节」属性值补上 valueId，返回补了几条。
+
+    妙手属性 100397（季节）只接受枚举值；valueId 为空就是「自定义输入」→
+    会被拒。这一步在**写回草稿**（文字处理）和**认领/发布**两条路上都要做。
+    """
+    fixed = 0
+    if not isinstance(payload, dict):
+        return 0
+    for attribute in payload.get("productAttributes") or []:
+        if (not isinstance(attribute, dict)
+                or str(attribute.get("attributeId") or "") != "100397"):
+            continue
+        for value in attribute.get("attributeValues") or []:
+            if not isinstance(value, dict) or value.get("valueId") not in (None, ""):
+                continue
+            option_id = season_option_id(value.get("valueName"))
+            if option_id:
+                value["valueId"] = option_id
+                fixed += 1
+    return fixed
 
 
 def _claim_site_rate(site: str) -> Decimal | None:
@@ -555,21 +608,79 @@ def _is_credential_error(exc: Exception) -> bool:
         [appNotFound]：应用不存在或已禁用        ← 应用被禁用/删除
         [invalidToken] / [tokenExpired]          ← 令牌失效
         [appUnauthorized] / [unauthorized]       ← 未授权
+        [fail]：未授权【阿里1688】，请先授权      ← 采集源没授权（2026-12-08）
 
     为什么单独识别：这类错误重试一万次都是同样结果，只有去妙手开放平台
     把应用恢复、重新授权才行。混进「稍后重试」里说，用户会一直点重试。
 
     判据同时看错误码和原文 —— 妙手不同接口给的 code 不一致，有的只给中文。
+    `未授权【X】` 这种采集渠道级授权缺失也归这里：账号本身能用（其他接口
+    正常），但没绑定采集源，`fetch_items` 每次都会被拒。
     """
     code = str(getattr(exc, "code", "") or "").lower()
     text = str(exc or "").lower()
     if code in {"appnotfound", "invalidtoken", "tokenexpired",
-                "appunauthorized", "unauthorized", "invalidappkey"}:
+                "appunauthorized", "unauthorized", "invalidappkey",
+                "unauthorizedsource", "sourceunauthorized"}:
         return True
     return any(marker in text for marker in (
         "appnotfound", "应用不存在", "应用已禁用", "应用被禁用",
         "invalidtoken", "token 已失效", "令牌已失效", "未授权",
+        "请先授权", "没有授权", "未绑定采集", "采集源未绑定",
+        "未绑定采集源", "授权后采集",
     ))
+
+
+def _credential_action_hint(text: str) -> str:
+    """把「未授权 / 应用被禁用」细化成**具体去哪个后台、点哪一项**（2026-12-08）。
+
+    现场（服务器实调账号 34 / liuhaihua）：
+
+        MiaoshouError: 妙手接口失败 [fail]：未授权【阿里1688】，请先授权
+        公共箱 0 行 / 采集箱 0 行
+
+    这是**采集渠道级**授权缺失：妙手账号本身能用（其他接口正常），但它没有
+    绑定「阿里1688」这个采集源，所以 `fetch_items` 必然失败。原来靠
+    `_is_credential_error` 只给一句「去妙手开放平台确认应用是否被禁用」，
+    方向是错的 —— 应用没被禁，缺的是采集源授权。用户照着去开放平台怎么
+    找都找不到，于是只能反复重试。
+
+    所以这里按错误原文再分一层，把动作说准。
+    """
+    return _credential_guidance(text)[0]
+
+
+def _credential_guidance(text: str) -> tuple[str, str, str]:
+    """返回 (结论, 该做什么, 采集渠道)。前端按 action 显示，不解析 message。"""
+    lowered = str(text or "").casefold()
+    channel = ""
+    for marker, name in (("阿里1688", "阿里1688"), ("1688", "阿里1688"),
+                         ("淘宝", "淘宝/天猫"), ("天猫", "淘宝/天猫"),
+                         ("拼多多", "拼多多"), ("抖店", "抖店"), ("tiktok", "TikTok")):
+        if marker.casefold() in lowered:
+            channel = name
+            break
+    if channel:
+        return (f"该妙手账号还没有授权「{channel}」采集源，所以货源链接一律采集失败。",
+                f"用这个账号登录妙手后台 →「采集/商品采集」→ 授权并绑定「{channel}」"
+                "采集源；授权后重新认领即可（不用重装、重试也没用）。",
+                channel)
+    if any(word in lowered for word in ("应用不存在", "应用已禁用", "应用被禁用",
+                                        "appnotfound")):
+        return ("账号凭据在妙手侧已失效（应用不存在或已禁用）。",
+                "让管理员到妙手开放平台确认该应用是否被禁用或删除，"
+                "恢复后重新授权账号再认领。", "")
+    return ("妙手拒绝了这个账号的授权（令牌失效或接口未授权）。",
+            "到妙手后台重新授权该账号后重新认领；重试不会自己好。", "")
+
+
+def _raise_permanent_collect_error(exc: MiaoshouError, url: str = "") -> None:
+    """永久错误在**第一次**就抛出去，不再按链接继续空转。"""
+    message, action, channel = _credential_guidance(str(exc))
+    raise CarrierError(
+        message, accountReauth=True, permanent=True, needAuth=True,
+        action=action, channel=channel,
+        upstream=str(exc)[:200], link=url)
 
 
 def _reconcile_claimed_draft(client: MiaoshouClient, common_id: int | None,
@@ -683,6 +794,10 @@ def wait_until_collected(client: MiaoshouClient, common_id: int, *,
                 message = str(exc)
                 if "已经采集" in message or "already" in message.lower():
                     return True
+                # 授权/凭据类错误：等 12 轮 × 3 秒（36 秒）也不会变好。
+                # 直接抛给人看（2026-12-08，未授权【阿里1688】那次）。
+                if _is_credential_error(exc):
+                    _raise_permanent_collect_error(exc)
                 if progress:
                     progress({"stage": "waiting", "commonId": common_id,
                               "status": "collecting", "attempt": attempt + 1,
@@ -702,13 +817,23 @@ def wait_until_collected(client: MiaoshouClient, common_id: int, *,
 
 
 def find_in_common_box(client: MiaoshouClient, source_item_id: str) -> int | None:
-    """复用已采集过的公共箱商品：重复采集会得到 status=skip 行，反而挡认领。"""
+    """复用已采集过的公共箱商品：重复采集会得到 status=skip 行，反而挡认领。
+
+    ## 永久错误不能在这里被吞掉（2026-12-08）
+
+    原来 `except MiaoshouError: return None` —— 连「未授权【阿里1688】」
+    也被当成「公共箱里没有这件货」，于是流程继续往下走，每条链接再各自
+    失败一次。用户看到的是转了好久然后一句「请稍后重试」。
+    现在：凭据/授权类错误直接抛，别的（网络抖一下）才当「没找到」。
+    """
     offer = str(source_item_id or "").strip()
     if not offer:
         return None
     try:
         listing = client.common_box_list(page_no=1, page_size=20, source_item_keyword=offer)
-    except MiaoshouError:
+    except MiaoshouError as exc:
+        if _is_credential_error(exc):
+            _raise_permanent_collect_error(exc, offer)
         return None
     rows = (listing.get("data") or {}).get("detailList") or []
     for row in rows:
@@ -977,12 +1102,16 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
         # 这类错误重试一万次也没用，只有「去妙手后台把应用恢复」能解决。
         # 所以必须说清楚，并且给出可操作的指引。
         if _is_credential_error(exc):
-            raise CarrierError(
-                f"账号凭据在妙手侧已失效（{str(exc)[:100]}）。"
-                "请让管理员到妙手开放平台确认该应用是否被禁用或删除，"
-                "恢复后重新授权账号再认领。",
-                accountReauth=True) from exc
+            # 采集源未授权 / 应用被禁用：重试一万次都是同一句话。
+            # 原来这里给的是「去开放平台确认应用」—— 遇到「未授权【阿里1688】」
+            # 时方向全错（应用是好的，缺的是采集源授权）。现在按原文分诊。
+            message, action, channel = _credential_guidance(str(exc))
+            raise CarrierError(message, accountReauth=True, permanent=True,
+                               needAuth=True, action=action, channel=channel,
+                               upstream=str(exc)[:200]) from exc
         raise CarrierError("读取当前账号的公共采集箱失败，请稍后重试") from exc
+
+
     url = ""
     failures = 0
     preferred_index = 0
@@ -1039,6 +1168,22 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 fetched = client.fetch_items([url])
             except MiaoshouError as exc:
                 mark(db, url, ok=False)
+                # ★ 永久错误（采集源未授权 / 应用被禁用 / 令牌失效）**立刻停**。
+                #
+                # 2026-12-08 现场（服务器实调账号 34 liuhaihua）：
+                #   MiaoshouError: 妙手接口失败 [fail]：未授权【阿里1688】，请先授权
+                # 两条批次各自把 8 条链接挨个试了一遍、每条还要
+                # fetch(≤90s) + wait(12×3s)，白转 24~30 秒才判失败，
+                # 报出来的还是「请稍后重试」—— 而正确动作只有一个：
+                # 去妙手后台给这个账号授权 1688 采集源。
+                #
+                # 判据用 `_is_credential_error`（错误码 + 中文原文都看），
+                # 这类错误重试不会变好，继续跑只是把用户的时间烧掉。
+                if _is_credential_error(exc):
+                    if progress:
+                        progress({"stage": "link_failed", "link": url,
+                                  "error": str(exc)[:120], "permanent": True})
+                    _raise_permanent_collect_error(exc, url)
                 failures += 1
                 if progress:
                     progress({"stage": "link_failed", "link": url,
@@ -1397,16 +1542,45 @@ def target_warehouse_id(client: MiaoshouClient, shop_id: int) -> str:
     raise CarrierError(f"店铺 {shop_id} 没有可用仓库", shopId=str(shop_id))
 
 
+def _category_leaf_ok(item: Mapping[str, Any]) -> bool:
+    """这个类目节点能不能直接保存：必须是叶子（isLastLevel=1）且没被停用。"""
+    return str(item.get("isLastLevel")) == "1" and not item.get("disabled")
+
+
 def resolve_leaf_cid(client: MiaoshouClient, cid: Any, site: str = "MY",
                      name_hint: str = "",
-                     tree: Mapping[str, Any] | bool | None = None) -> Any:
+                     tree: Mapping[str, Any] | bool | None = None,
+                     title: str = "") -> Any:
     """把「父级类目 cid」换成可用的叶子类目 cid。
 
     妙手保存商品只接受叶子类目（isLastLevel=1）。采集回来的商品常常带的是
     父级类目（如 834568「运动与户外服装」），直接写入会报
     「站点【MY】类目【834568】不存在，请重新选择类目」。
-    这里查一次类目树：cid 已是叶子就原样返回；是父级就往下找第一个可用的叶子；
-    找不到就按 name_hint（类目中文名）模糊匹配一个可用叶子。
+
+    ## 2026-12-15 修：父级不许再「取第一个孩子」
+
+    原来父级一律 `first_leaf()` —— 按 API 返回顺序取第一个叶子。
+    实测 MY 站 834696「运动鞋」是**父级**，它的第一个孩子正好是
+    603171「舞鞋」，于是 41 件运动鞋全被写成了「舞鞋」
+    （库里 `products.cid=834696` 而 `payload.cid=603171`，一眼可见）。
+
+    「第一个叶子」在类目树里没有任何语义 —— 它只是 API 返回顺序的副产品，
+    换个站点、换个时间就可能换成别的类目。现在的顺序：
+
+      1. cid 本身已是可用叶子 → 原样返回；
+      2. 父级**只有一个叶子后代** → 没有歧义，用它；
+      3. `name_hint`（类目中文名）与某个叶子类目的名字**完全相同**（中文名或站点名）
+         → 用那个叶子；
+      4. `title`（商品标题）命中 `category_service.CATEGORY_RULES` 的品类词 →
+         在该父级的叶子里唯一命中那个 → 用它
+         （负责人 2026-12-15：「正常不是都标好了什么跑步鞋什么的吗」——
+          这句词表就是入仓时给「没 cid」的商品标出跑步鞋/儿童运动鞋的那套，
+          父级 cid 也该走它，而不是取第一个孩子）；
+      5. 其余情况**保持原 cid 不动**并打警告（带候选清单）—— 妙手会报
+         「类目不存在」，人在界面上选对，好过悄悄写成错的。
+
+    子串匹配（旧版 hint in names）也一起去掉：hint 若是「鞋」会命中第一个含
+    「鞋」的叶子，和「取第一个孩子」是同一类错。
     """
     text = str(cid or "").strip()
     if not text:
@@ -1429,44 +1603,98 @@ def resolve_leaf_cid(client: MiaoshouClient, cid: Any, site: str = "MY",
             flat.append(value)
             walk(value.get("children"))
 
+    # flat 只用于建 by_cid 和叶子全集；walk 收的是 dict（API 返回的 children 是映射）
     walk((tree.get("data") or {}).get("cateTree"))
     by_cid = {str(item.get("cid")): item for item in flat}
     node = by_cid.get(text)
-    if node is None:
-        # cid 不属于该站点：按类目名兜一个可用叶子
-        node = None
-    elif str(node.get("isLastLevel")) == "1" and not node.get("disabled"):
+    if node is not None and _category_leaf_ok(node):
         return node.get("cid")
 
-    def first_leaf(item: dict[str, Any]) -> Any:
-        stack = [item]
-        while stack:
-            current = stack.pop(0)
-            if (str(current.get("isLastLevel")) == "1"
-                    and not current.get("disabled")):
-                return current.get("cid")
-            for child in (current.get("children") or {}).values():
-                if isinstance(child, dict):
-                    stack.append(child)
+    hint = str(name_hint or "").strip().casefold()
+
+    def _names_of(item: Mapping[str, Any]) -> set[str]:
+        return {str(item.get("name") or "").strip().casefold(),
+                str(item.get("nameChinese") or "").strip().casefold()} - {""}
+
+    def _label_of(item: Mapping[str, Any]) -> str:
+        return str(item.get("nameChinese") or item.get("name") or item.get("cid") or "")
+
+    def exact_hit(leaves: list[dict[str, Any]]) -> Any:
+        """类目名（中文名/站点名）与 hint 完全相同的唯一叶子；没有或不唯一 → None。"""
+        if not hint:
+            return None
+        hits = [item for item in leaves
+                if _category_leaf_ok(item) and hint in _names_of(item)]
+        cids = list(dict.fromkeys(str(item.get("cid")) for item in hits))
+        return hits[0].get("cid") if len(cids) == 1 else None
+
+    def title_hit(leaves: list[dict[str, Any]]) -> Any:
+        """标题命中品类关键词 → 在候选叶子里唯一命中的那个。
+
+        词表就是入仓时给「没 cid 的商品」标类目的 CATEGORY_RULES
+        （category_service）：照它的规则顺序、按「唯一命中才采信」，
+        和入仓那条路的口径完全一致。命中的叶子不在候选里就继续试下一条规则。
+        """
+        folded = str(title or "").strip().casefold()
+        if not folded or not leaves:
+            return None
+        from services.category_service import CATEGORY_RULES
+
+        for words, names in CATEGORY_RULES:
+            if not any(str(word).casefold() in folded for word in words):
+                continue
+            wanted = {str(name).strip().casefold() for name in names}
+            hits = [item for item in leaves if _names_of(item) & wanted]
+            cids = list(dict.fromkeys(str(item.get("cid")) for item in hits))
+            if len(cids) == 1:
+                return hits[0].get("cid")
         return None
 
-    if node is not None:
-        leaf = first_leaf(node)
-        if leaf is not None:
-            logger.info("类目 %s 是父级，改用其叶子类目 %s", text, leaf)
-            return leaf
+    def leaves_under(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """node 子树里的全部可用叶子（BFS，仅用于「是否唯一」和候选清单）。"""
+        found: list[dict[str, Any]] = []
+        stack = [child for child in (item.get("children") or {}).values()
+                 if isinstance(child, dict)]
+        while stack:
+            current = stack.pop(0)
+            if _category_leaf_ok(current):
+                found.append(current)
+            else:
+                stack.extend(child for child in (current.get("children") or {}).values()
+                             if isinstance(child, dict))
+        return found
 
-    # 按中文名模糊匹配一个可用叶子（如「运动服饰」→ 运动套装）
-    hint = str(name_hint or "").strip()
-    if hint:
-        for item in flat:
-            if str(item.get("isLastLevel")) != "1" or item.get("disabled"):
-                continue
-            names = f"{item.get('name') or ''}{item.get('nameChinese') or ''}"
-            if hint and (hint in names or names.find(hint) >= 0):
-                logger.info("按类目名「%s」匹配到叶子类目 %s", hint, item.get("cid"))
-                return item.get("cid")
-    logger.warning("类目 %s 无法解析成叶子类目，保持原值", text)
+    if node is not None:
+        leaves = leaves_under(node)
+        if len(leaves) == 1:
+            logger.info("类目 %s 是父级，只有一个叶子后代 %s，改用它",
+                        text, leaves[0].get("cid"))
+            return leaves[0].get("cid")
+        matched = exact_hit(leaves)
+        if matched is not None:
+            logger.info("类目 %s 是父级，按类目名「%s」选中叶子 %s",
+                        text, name_hint, matched)
+            return matched
+        matched = title_hit(leaves)
+        if matched is not None:
+            logger.info("类目 %s 是父级，按标题品类词选中叶子 %s（标题：%s）",
+                        text, matched, str(title or "")[:60])
+            return matched
+        candidates = "、".join(f"{c.get('cid')}:{_label_of(c)}" for c in leaves[:8])
+        logger.warning(
+            "类目 %s（%s）是父级，%d 个叶子无法由类目名/标题确定，保持原 cid"
+            "（候选：%s）—— 妙手会报类目不存在，请在界面上选叶子类目",
+            text, _label_of(node), len(leaves), candidates or "无")
+        return cid
+
+    # cid 不在该站点的树里：只接受「类目名完全相同的唯一叶子」，绝不模糊猜
+    matched = exact_hit([item for item in flat if _category_leaf_ok(item)])
+    if matched is not None:
+        logger.info("类目 %s 不在站点 %s 的类目树里，按类目名「%s」选中叶子 %s",
+                    text, site, name_hint, matched)
+        return matched
+    logger.warning("类目 %s 不在站点 %s 的类目树里，也无法按类目名确定，保持原值",
+                   text, site)
     return cid
 
 
@@ -2129,16 +2357,7 @@ def adapt_payload(payload: Mapping[str, Any], *, shop_id: int,
             body.pop(field, None)
     if leaf_cid not in (None, ""):
         body["cid"] = leaf_cid
-    for attribute in body.get("productAttributes") or []:
-        if not isinstance(attribute, dict) or str(attribute.get("attributeId") or "") != "100397":
-            continue
-        for value in attribute.get("attributeValues") or []:
-            if not isinstance(value, dict) or value.get("valueId") not in (None, ""):
-                continue
-            option_id = SEASON_VALUE_IDS.get(
-                str(value.get("valueName") or "").strip().casefold())
-            if option_id:
-                value["valueId"] = option_id
+    normalize_season_attributes(body)
     skus = body.get("skuMap") or {}
     if isinstance(skus, dict):
         if body.get("weight") in (None, ""):
@@ -2290,6 +2509,7 @@ def fill_carriers(client: MiaoshouClient, carriers: Iterable[int],
     """用成品 payload 覆盖每个载体；每个载体先重读拿自己的 ossMd5。
 
     `strict_readback=True`：读回核验把价格和类目也算作失败依据（发布前用）。
+
     """
     carrier_list = list(carriers)
     payload_list = list(payloads)
@@ -2366,7 +2586,8 @@ def fill_carriers(client: MiaoshouClient, carriers: Iterable[int],
             leaf_cid = resolve_leaf_cid(
                 client, payload.get("cid"), site=site,
                 name_hint=str(payload.get("categoryNameCn") or payload.get("categoryName") or ""),
-                tree=cached_tree)
+                tree=cached_tree,
+                title=str(payload.get("title") or ""))
             # 关键：规格必须按妙手文档整理，否则报「SKU「颜色-尺码」不存在」。
             #   1. attrId 用类目元数据里的真实值（颜色 100000 / 尺码 100007）
             #   2. skuMap 的 key 各段按 ID 升序排列
@@ -2506,6 +2727,7 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                               verify_readback: bool = False,
                               strict_readback: bool = False,
                               category_trees: dict[str, Mapping[str, Any] | bool] | None = None,
+                              reuse_carriers: Mapping[int, int] | None = None,
                               ) -> dict[str, Any]:
     """Create carriers while the consumer covers each one as soon as it arrives.
 
@@ -2517,8 +2739,17 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
 
     类目树在一个认领周期内不变（同一站点），由调用方
     `claim_job_service.run()` 建一次、所有组共用即可。
+
+    ## `reuse_carriers`：续跑时复用已经建好的空壳载体（2026-12-11）
+
+    `{成品下标: 载体ID}`。传进来的这些位置**不再复制**，直接拿已有草稿
+    去覆盖。载体空壳天生就是拿来覆盖的，重建纯属浪费 —— 现场 607 件跑出
+    397 成功，采集箱却堆了 500 条（差额 103 条是覆盖失败/中断留下的空壳，
+    以前没记录、续跑只能重建，越跑越脏）。
     """
     payload_list = list(payloads)
+    reuse = {int(k): int(v) for k, v in (reuse_carriers or {}).items()
+             if int(k) < len(payload_list)}
     if not payload_list:
         raise CarrierError("需要至少 1 个成品商品", required=1)
 
@@ -2545,6 +2776,9 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
     producer_errors: list[Exception] = []
     progress_lock = threading.Lock()
     carrier_index = 0
+    # 复用清单占用的 payload 下标（2026-12-14）。新载体必须绕开它们，
+    # 否则同一件商品会收到两个载体，或者 A 的 payload 写进 B 的草稿。
+    _reuse_slots: set[int] = {int(k) for k in (reuse or {})}
 
     def report(event: dict[str, Any]) -> None:
         if progress:
@@ -2553,17 +2787,74 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
 
     def publish_carrier(detail_id: int) -> None:
         nonlocal carrier_index
+        # 跳过所有「已被复用占用」的下标，否则新载体和复用载体会撞号，
+        # 消费者按下标取 payload 就会错位（2026-12-14）。
+        while carrier_index in _reuse_slots:
+            carrier_index += 1
         index = carrier_index
         carrier_index += 1
         ready.put((index, detail_id))
 
+    # ## 复用已有载体（2026-12-11）
+    #
+    # 先把「已经建好、只是没覆盖成功」的空壳塞进队列，生产者只负责补
+    # 剩下的。这样续跑时不会把同一件商品再复制一遍 —— 现场事故就是
+    # 反复重建把采集箱堆到 500 条。
+    #
+    # 顺序必须与 payload_list 对齐：消费者按下标取 payload 来覆盖，
+    # 下标错了会把 A 商品的数据写进 B 商品的草稿。
+    #
+    # ## 2026-12-14 修：复用载体不能用 publish_carrier
+    #
+    # 现场：`clm_af06a3f80c21`（账号 21 任秀俊，110 件，复用 11 个载体）
+    # 卡在 `stage=carrier_reused, sourceIndex=2, created=11`，永远 0%。
+    #
+    # 根因：`publish_carrier` 自己维护 `carrier_index` 从 0 递增，**忽略
+    # 传进来的商品下标**。而复用清单的 key 是 payload 下标（可能是
+    # 2、7、15……）。于是：
+    #   · `reuse[2]` 的载体被塞成 `index=0` → 商品 0 的 payload 写进
+    #     商品 2 的草稿，**数据错位**；
+    #   · `carrier_index` 被复用循环推到 11，生产者补新载体时从 11 开始
+    #     编号，但消费者还在等 3..109 → 队列里永远等不齐 → 卡死。
+    #
+    # 修法：复用载体直接按**它自己的下标**入队，不碰 `carrier_index`；
+    # 新载体的编号从「复用之外的下标」继续，保证两边不撞号。
+    # ## 复用载体不能阻塞主线程（2026-12-14）
+    #
+    # `ready` 的 `maxsize=READY_BUFFER`（3）是为了让生产者别跑太快。
+    # 但复用循环是在**主线程**里跑的，而消费者（下面那个 while）还没开始 ——
+    # 复用 11 个时，第 4 次 `put` 就会永久阻塞，整个批次卡死。
+    #
+    # 现场 `clm_af06a3f80c21` 就是这样卡住的：`created=11` 但
+    # `sourceIndex=2`（第 3 个就停了），批次永远 0%。
+    #
+    # 修法：把复用入队也放进**生产者线程**里，和新建载体一起走同一条
+    # 队列。主线程只管消费，不会自己堵自己。
+    reuse_indexes = set(reuse)
+    # 新载体从「第一个没被复用的下标」开始编号（`publish_carrier` 里
+    # 每建一个还会再跳过，这里只是省掉开头的几次循环）
+    while carrier_index < len(payload_list) and carrier_index in reuse_indexes:
+        carrier_index += 1
+
     def create() -> None:
         try:
+            # 先把复用载体塞进队列（在生产者线程里，阻塞也没关系 ——
+            # 消费者同时在取，队列会流动起来）
+            for idx in sorted(reuse):
+                ready.put((int(idx), int(reuse[idx])))
+                if progress:
+                    progress({"stage": "carrier_reused", "sourceIndex": idx,
+                              "detailId": str(reuse[idx]),
+                              "total": len(payload_list),
+                              "created": len(reuse)})
             # 每件成品自带的 1688 货源链接（2026-11-20 修）：
             # 载体必须用这个商品自己的货源，否则出单后采购员买错货。
             # 拿不到就走池子轮换（老行为），不阻断。
             _preferred = source_link.source_urls_of(payload_list)
-            collect_carriers(db, client, count=len(payload_list),
+            missing = len(payload_list) - len(reuse_indexes)
+            if missing <= 0:
+                return
+            collect_carriers(db, client, count=missing,
                              progress=report, on_carrier=publish_carrier,
                              preferred_urls=_preferred)
         except Exception as exc:  # surfaced after any already-created carriers are covered
@@ -2663,6 +2954,19 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
     producer.join()
     if producer_errors:
         exc = producer_errors[0]
+        # ## 永久错误必须原样往上抛，不能降级成一条 failures 字符串
+        #
+        # 2026-12-08 现场：账号 34（liuhaihua）没授权「阿里1688」采集源。
+        # `collect_carriers` 正确地 3.8 秒就抛了 `CarrierError(permanent=True)`，
+        # 但这个函数把它**折成一句 failures 文字**返回，`permanent` 标志在
+        # 这里蒸发 —— 上层的 publish_service 只看到「载体全部写入失败」，
+        # 照常重试 3 次 × 5 块，608 件的批次白跑 119.7 秒，界面上还是一条
+        # 通用的「处理失败或结果未知」。
+        #
+        # 所以：授权类 / 永久性错误直接重抛。已经建出来的空草稿由调用方
+        # 按原逻辑核对，这个标志只是一条「重试没有意义」的快车道。
+        if isinstance(exc, CarrierError) and (exc.details or {}).get("permanent"):
+            raise exc
         # CarrierError 的 message 现在已经是给用户看的那句（「妙手接口超时，
         # 请稍后重试…」）。再套一层「载体创建中断：」只会把结论淹掉，
         # 而且「中断」「载体」都是内部词。技术原文单独放进 details。
@@ -2676,6 +2980,7 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
         failures.append(message)
         failure_details.append({"sourceIndex": len(created), "certain": False,
                                 "reason": message, "upstream": technical})
+
     if len(created) < len(payload_list) and not producer_errors:
         failures.append(
             f"妙手只建出 {len(created)} 个空草稿，这批要 {len(payload_list)} 个；"

@@ -69,11 +69,20 @@ export function ProgressPanel({
           : "";
   // 图片阶段：挑图 → 识别 → 提交翻译 → 写回。
   // 图片是独立后台线程，文字跑完它可能还在跑，必须单独显示当前步骤。
-  // 四个明确的状态：等待开始 / 排队中（等并发位）/ 识别中 / 翻译中 / 已完成
+  //
+  // 2026-12-05 改：原来 `imagePlanned === 0` 时只显示「识别中…」一个词，
+  // 没有任何数字 —— 负责人原话「下面图片一直显示识别中，正常已经翻译了一些
+  // 图片了，可以显示已处理图片数/总图片数」。原因是 `imagePlanned` 要等每件
+  // 商品处理返回 `requested` 才累加，OCR 阶段（占 74% 时间）它一直是 0。
+  //
+  // 现在：只要还在跑且还没有 planned，就显示「已处理 X / Y 件」的件级进度，
+  // 让用户至少能看到在动、动了多少，而不是一个静止的「识别中…」。
   const imageStageHint = !settings.imagesEnabled
     ? ""
     : run.imagePlanned === 0
-      ? running ? "识别中…" : ""
+      ? running
+        ? (run.done > 0 ? `识别中 · 已完成 ${run.done}/${run.total} 件` : "识别中…")
+        : ""
       : run.imageDone >= run.imagePlanned
         ? "已翻译完"
         : run.imageDone > 0

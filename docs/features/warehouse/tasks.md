@@ -240,9 +240,138 @@
 
 详见 `claim-concurrency-2026-12-01.md`。
 
+## 已修复（0.1.99）
+
+- [x] **「货源链接采集失败」= 妙手账号没授权 1688 采集源**（v0.1.99）：
+      账号 `liuhaihua`(34) 调 `fetch_items` 回
+      `妙手接口失败 [fail]：未授权【阿里1688】，请先授权`，公共箱/采集箱均 0 行。
+      属**授权问题不是代码问题** —— 需用该账号去妙手后台授权「阿里1688」采集源。
+      代码侧修的是「不空转 + 说人话」：
+      · `collect_carriers` 遇凭据类错误**第一次就停**（24~30 秒 → 3.8 秒）
+      · `collect_and_fill_carriers` 不再把 `CarrierError(permanent)` 折成字符串
+        （整批 119.7 秒 → 7.6 秒，这是端到端才抓出来的第 4 层丢失）
+      · `claim_job_service` 写 `Batch.errors[{kind:"permanent", needAuth, channel,
+        message, action}]` + `progress.{permanent,needAuth,reason,action}`
+      · 前端卡片直接展示（不必点「查看明细」），并标明「重试不会自己好」
+      · 任何有失败件的批次至少有一条可读原因（`_ensure_failure_reason`）
+      详见 `permanent-error-visibility-2026-12-08.md`。
+
 ## 待完成
 
 - [ ] 软删除恢复：被删除的商品可从"回收站"恢复（目前删了就没了）
 - [ ] 批量发布：自动化结果页支持一次选多个商品发布（当前只能逐个）
 - [ ] 图片本地上传：用户可以在仓库直接上传本地图片替换（当前只能输入 URL）
 - [ ] 自动化结果导出：导出为 Excel 便于离线核对
+
+- [x] **成品仓库 627 件上架违规全量体检**（v0.1.99）：
+      负责人「产品上架店铺一直违规」。
+      标题：627 件全查，621 件合规，**0 件严重违规**，6 件 `terlaris`/`terbaik`
+      绝对化用语待删（全在 `C lm shop`）。
+      图片：627 件 / 2923 张（实际扫描 4711 张含重复）全扫，
+      **确认违规 18 件 + 隐性仿牌 4 件**，全部集中在两家店：
+        · `C HYY SHOP` 24 件 blocker —— 中文文案图（工厂招商/尺码表/
+          「我是厂家无中间商」）、CHANEL/Dior logo、Hermès H 扣仿牌、
+          Lazada/Shopee 平台墙、淘宝链接水印
+        · `Csupershop` 9 件 blocker —— 1688 链接水印、
+          `Pilihan Terbaik` 自制荣誉徽章、Gucci 绿红绿织带配色
+      另有 8 件是 OCR 误报（把图案/背景认成汉字），已逐张看图排除。
+      **根因：违规出在图片，不在标题。**
+      详见 `上架违规体检-2026-12-08.md`。
+
+      技术事故：第一版脚本单进程跑 627 件 OCR 把生产机压死（内存泄漏，
+      见 `rules.md`「任何吃 onnxruntime 的脚本必须走短命子进程」）。
+      改用 `_audit/image_audit_safe.py`（一批一子进程 + setrlimit 2GB +
+      MemAvailable 体检 + 批间 sleep + jsonl 续跑）后 35.3 分钟跑完，
+      可用内存全程稳定 6.6GB，生产零影响。
+
+## 认领任务断点续跑 + 载体复用（2026-12-11，v0.1.101）
+
+负责人：「批次里面如果成功覆盖的就会打上标记，而失败和没有开始覆盖的
+都没有，下次继续恢复任务的时候就会把前面失败的和没有做完的全部弄完，
+其次没有建出来的载体还是接着弄懂吗，我要的以后也没问题懂吗」。
+
+### 事故背景
+
+607 件认领跑成 397 成功，采集箱却有 **500 条**（全是同一件商品
+`commonId=4196183494` 的不同草稿，16:30–17:06 匀速刷了 36 分钟）。
+差额 103 条是覆盖失败/中断留下的空壳载体，**因为批次表不存载体 ID**，
+续跑只能重建，越跑越脏。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `models/batch.py` | `BatchItem` 新增 `carrier_id`（BigInteger）+ `carrier_stage`（String16） |
+| `migrations/versions/20261211_0001_carrier_resume.py` | 新增迁移（含 `ix_batch_items_carrier` 索引） |
+| `services/claim_job_service.py` | `_mark_item_carrier` / `_mark_items_covered`；`report` 里把 `carrier_created` 落库（**只 flush**）；`continue_job` 改捡 `pending`+`failed` 并带 `reuseCarriers` |
+| `services/publish_service.py` | `publish` 新增 `_reuse_carriers`，按组换成本组下标 |
+| `services/carrier_service.py` | `collect_and_fill_carriers` 新增 `reuse_carriers`：复用载体先入队，生产者只补缺失 |
+| `scripts/deploy_server.py` | 补 `models/batch.py` + 迁移文件进 FILES |
+
+### 验证
+
+```
+线上版本 0.1.101，db ok
+新列: [('carrier_id','bigint'), ('carrier_stage','character varying')]
+索引: ['ix_batch_items_carrier']
+标记测试: 3600115237 built
+续跑捡 failed: True / 带 reuseCarriers: True / 载体支持复用: True
+```
+
+测试：`tests/test_claim_resume_carrier.py` 新增 13 条；
+`tests/test_claim_continue.py` 按新口径重写（3 条）。
+认领相关 22 条全过。
+
+### 你现在的操作
+
+点「继续未完成」不再只跑 pending —— **207 件 pending + 3 件 failed 一起跑**，
+其中已经有载体的那部分直接复用草稿，不会再往采集箱里灌新草稿。
+成功后标记 `covered`；再中断也能接着来，不会丢进度。
+
+---
+
+## 类目「舞鞋」事故：父级类目不许再取第一个孩子（2026-12-15）
+
+### 现象
+
+负责人：「类目很多是舞鞋」。库里对出来：**41 件**商品的 `products.cid = 834696`
+（运动鞋）而 `payload.cid = 603171`（舞鞋）—— 写进妙手的全都是舞鞋。
+
+### 根因（查证，不是猜）
+
+| 查证项 | 结果 |
+|---|---|
+| `resolve_leaf_cid("834696", hint="运动鞋")` | 真实 MY 树上返回 **603171** |
+| 834696「Kasut Sukan / 运动鞋」 | `isLastLevel=0`，**父级**，20 个孩子 |
+| 它的第一个孩子 | **603171「Kasut Menari / 舞鞋」** |
+| 旧逻辑 | 父级一律 `first_leaf()`（BFS 取第一个叶子）→ 就是 603171 |
+
+「第一个叶子」只是 API 返回顺序，没有业务含义。另一个同源坑：`name_hint`
+是子串匹配（hint 为「鞋」就会命中第一个含“鞋”的叶子）。
+
+### 修法（`services/carrier_service.py::resolve_leaf_cid`）
+
+只有这几种情况会自动换 cid，其余**保持原 cid 并打警告**（带候选清单）：
+
+1. cid 本身已是可用叶子 → 原样返回；
+2. 父级**只有一个叶子后代** → 用它；
+3. 类目名与 `name_hint` **完全相同**（中文名或站点名）→ 用它；
+4. **标题**命中 `category_service.CATEGORY_RULES` 的品类词 → 在该父级的叶子
+   后代里唯一命中那个 → 用它（和入仓时给「没 cid」商品标跑步鞋的是同一套词表；
+   负责人 2026-12-15：「正常不是都标好了什么跑步鞋什么的吗」）。
+
+顺带：`product_service.KNOWN_CATEGORY_NAMES` 里 `"603171": "运动鞋"` 是错的
+（603171 是舞鞋）→ 改成「舞鞋」。
+
+### 测试
+
+`server/tests/test_leaf_category.py`（15 条）：
+父级不再被猜成任何叶子（原样回归）、hint 完全匹配、标题品类词命中、
+标题词命中但不在本父级叶子里 → 不越级、只有唯一叶子、未知 cid 只认完全同名、
+停用叶子不选、树不可用保持原值、警告里带候选清单。全部通过。
+
+### 「为什么有的显示英文」
+
+妙手类目树里 939912 这个叶子的 `nameChinese` 本身就叫 `Inline & Roller Skating`
+（`categories.name_cn` == `name`），不是本地翻译弄丢的。库里这种叶子共有 111 个
+（水果类：Apples, Salak & Pears…）。要中文要么在妙手改类目名，要么展示层补映射。

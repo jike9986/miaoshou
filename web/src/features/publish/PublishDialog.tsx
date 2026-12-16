@@ -76,7 +76,28 @@ export function PublishDialog({
   // 多账号模式：只要有多个账号就显示多账号选择器
   const isTeacher = accounts.length > 1;
   const { data: auth } = useAuthStatus();
-  const shopsQuery = useShops(auth?.accountId, { enabled: open && connected });
+  // ## 打开对话框时回源一次店铺列表（2026-12-11）
+  //
+  // 负责人：「为什么有的店铺绑定的时候是一个店铺，后续有新的店铺
+  // 软件显示不了怎么还没修好」。
+  //
+  // 根因不是后端 —— 后端 `fetch_shops` 本来就有 5 分钟 TTL 自动回源。
+  // 问题是**从来没人请求过**：认领路径只有这里会调 `/shops`，而它一直用
+  // `refresh=false`，于是只要缓存里有东西就永远返回旧列表。实测 34 个
+  // 账号的缓存全部过期（最短 80 分钟，最长 42 天），账号 38 廖娟在妙手
+  // 实际有 MY+PH 两个店，软件里只显示 1 个。
+  //
+  // 修法：`open` 变 true 时带 `refresh=1`。这是**展示路径**上的异步请求，
+  // 用户打开对话框的同时就在拉，不占用任何提交动作的时间；拉回来的是
+  // 最新列表，新开的店立刻出现在下拉框里。
+  //
+  // 不用「认领提交前强制刷新」的理由：那会给每个认领动作加一次网络往返
+  // （负责人明确否掉：「怎么可能多一秒」），而且提交时才发现列表变了
+  // 已经没有意义 —— 用户是在**看到下拉框**的那一刻需要最新数据。
+  const shopsQuery = useShops(auth?.accountId, {
+    enabled: open && connected,
+    refresh: open,
+  });
   const templatesQuery = useTemplates(open && connected);
   const selectTemplate = useSelectTemplate();
   const publish = usePublish();

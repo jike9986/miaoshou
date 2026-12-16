@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -13,6 +14,7 @@ from core.locks import hold_for_session
 from core.utils import new_batch_id, now_ts
 from db.session import SessionLocal
 from models.automation_run import AutomationRun, AutomationRunItem
+from models.account import Account
 from models.batch import Batch, BatchItem
 from models.operator import Operator
 from models.product import Product
@@ -51,6 +53,129 @@ STALE_JOB_SECONDS = 30 * 60
 BUSY_WAIT_STEP_SECONDS = 10
 BUSY_WAIT_MAX_SECONDS = 10 * 60
 
+# 同一妙手账号（app_key）的排队参数（2026-12-07）。
+#
+# 妙手的限流是按 app_key 算的，同一 key 起两个任务只会互相抢配额、
+# 把对方打成 504。所以同一 account 必须串行：后到的任务排队等前一个结束。
+#
+# 步长 5 秒（比 BUSY 的 10 秒快，因为这是「等上一个任务跑完」的常态等待，
+# 用户盯着界面看）；上限 2 小时 —— 一个 600 件的任务按 7 秒/件要 70 分钟，
+# 排队超过 2 小时说明前面那个卡住了，那时候报出来比无限等更好。
+ACCOUNT_QUEUE_STEP_SECONDS = 5
+ACCOUNT_QUEUE_MAX_SECONDS = 2 * 60 * 60
+
+
+def _is_permanent_error(exc: BaseException) -> bool:
+    """是不是「重试一百次也一样」的永久错误（2026-12-08）。
+
+    认两类：
+      · `details.permanent` —— carrier_service 判定过的授权/凭据类错误
+      · `details.accountReauth` —— 「账号得重新授权」这个老标记
+
+    为什么要在批次层单独判：永久错误落在 `_is_upstream_transient` 之外，
+    但它也不该走后面的「整块失败 → 继续下一块」。账号没授权时后面每一块
+    都会以同样的方式失败，跑完 500 件只是把 500 条一样的错误刷进结果表。
+    """
+    if not isinstance(exc, errors.AppError):
+        return False
+    details = getattr(exc, "details", None) or {}
+    if not isinstance(details, dict):
+        return False
+    return bool(details.get("permanent") or details.get("accountReauth"))
+
+
+def _permanent_error_record(exc: BaseException) -> dict[str, Any]:
+    """把永久错误整理成**界面能直接显示**的一条记录（2026-12-08）。
+
+    负责人：「这种各种各样的报错都要显示出来，这种没绑1688的也显示出来啊」。
+
+    原来授权类错误只落在 `BatchItem.message` 里 —— 要点「查看明细」才看得到，
+    卡片上一句都没有。现在统一成一条结构化记录，写进 `Batch.errors`，
+    界面上直接显示 `message`，并据 `needAuth` / `action` 给出可执行指引。
+
+    字段约定（前端按这几个键读，别改名）：
+      · kind     —— 固定 `permanent`，与逐件失败区分
+      · code     —— 上游错误码（未授权时可能是 `fail`）
+      · message  —— 人话结论，直接上屏
+      · action   —— 该做什么（「去妙手后台授权 阿里1688 采集源」）
+      · needAuth —— true 表示必须重新授权，重试无用
+      · channel  —— 缺授权的采集渠道（认出来的话）
+      · at       —— 时间戳，同一批次可能先后出现不同原因
+    """
+    details = getattr(exc, "details", None) or {}
+    message = str(getattr(exc, "message", "") or exc or "").strip()
+    upstream = str(details.get("upstream") or "") if isinstance(details, dict) else ""
+    code = ""
+    match = re.search(r"\[([^\]]+)\]", upstream or message)
+    if match:
+        code = match.group(1)
+    # 采集渠道：妙手原文形如「未授权【阿里1688】，请先授权」。
+    channel = ""
+    text = f"{message} {upstream}"
+    for marker, name in (("阿里1688", "阿里1688"), ("1688", "阿里1688"),
+                         ("淘宝", "淘宝/天猫"), ("天猫", "淘宝/天猫"),
+                         ("拼多多", "拼多多"), ("抖店", "抖店"), ("TikTok", "TikTok")):
+        if marker in text:
+            channel = name
+            break
+    action = ""
+    if isinstance(details, dict) and str(details.get("action") or "").strip():
+        action = str(details["action"]).strip()
+    elif channel:
+        action = f"用这个妙手账号登录妙手后台，授权/绑定「{channel}」采集源，然后重新认领。"
+    else:
+        action = "到妙手后台确认该账号的采集源授权与应用状态，处理完再重新认领。"
+    return {"kind": "permanent",
+            "code": code or "authorization",
+            "message": message or "妙手拒绝了该账号的授权",
+            "action": action,
+            "channel": channel,
+            "needAuth": True,
+            "upstream": upstream[:300],
+            "at": now_ts()}
+
+
+def _ensure_failure_reason(db: Session, batch: Batch, batch_id: str) -> None:
+    """有失败件却没有可读原因时，补一条批次级记录（2026-12-08）。
+
+    负责人：「这种各种各样的报错都要显示出来，这种没绑1688的也显示出来啊」。
+
+    现实是原因的来源很散：有的在 `BatchItem.message`，有的在 `Batch.errors`，
+    有的只进了日志。卡片上要能直接看到「为什么失败」，所以这里做一次兜底：
+
+      · 已经有 kind=permanent 的授权类记录 → 不动（那条最具体）
+      · 否则把第一件失败件的 message 提上来，没有就用一条通用兜底
+
+    只追加不覆盖：已有的逐件原因不动，`errors` 里允许多条形如 `{kind: ...}`。
+    """
+    try:
+        items = batch_service.items_of(db, batch_id)
+    except Exception:  # noqa: BLE001 - 收尾逻辑不能反过来把批次搞崩
+        return
+    failed = [item for item in items if item.status == "failed"]
+    if not failed:
+        return
+    errors_log = list(batch.errors or [])
+    has_permanent = any(isinstance(row, dict) and row.get("kind") == "permanent"
+                        for row in errors_log)
+    has_reason = any(isinstance(row, dict) and str(row.get("kind") or "") == "failure"
+                     for row in errors_log)
+    if has_permanent or has_reason:
+        return
+    sample = next((str(item.message or "").strip() for item in failed
+                   if str(item.message or "").strip()), "")
+    if not sample:
+        sample = "认领失败，妙手没有给出单件原因；请展开明细或到采集箱核对。"
+    errors_log.append({"kind": "failure",
+                       "code": "claim_failed",
+                       "message": sample[:500],
+                       "failedCount": len(failed),
+                       "action": "展开明细看每一件的原因；同一原因反复出现时，"
+                                 "按提示去妙手后台处理后重新认领。",
+                       "needAuth": False,
+                       "at": now_ts()})
+    batch.errors = errors_log
+
 
 def _is_busy_conflict(exc: BaseException) -> bool:
     """是不是「商品正被另一个任务占用」的互斥冲突（2026-12-04）。
@@ -62,6 +187,53 @@ def _is_busy_conflict(exc: BaseException) -> bool:
     return (isinstance(exc, errors.AppError)
             and str(getattr(exc, "code", "") or "") == errors.CONFLICT_BUSY)
 
+
+# 上游瞬时故障的退避秒数（2026-12-07）。
+#
+# ## 为什么必须重试
+#
+# 负责人：「超时应该是暂停啊怎么可能是失败」「1 件超时那就等啊，不超时继续啊」。
+#
+# 现场事故（12-07 15:17~15:41，账号 21 任秀俊）：
+#
+#     15:28:56  妙手接口失败：下游服务响应超时  → 批次 50 件全部失败
+#     15:41:00  同上                            → 批次 200 件全部失败
+#
+# 而当天「下游服务响应超时」在日志里**总共只出现 2 次**。2 次瞬时 504
+# 报废了 250 件商品，全部要人工重跑 —— 这是纯损失。
+#
+# 妙手的 `下游服务响应超时` 是网关等后端超时，属于**瞬时**故障：
+# 隔几秒重试往往就好了。这种错误必须重试，不能直接判死。
+#
+# 退避 2 / 4 / 8 秒，三次累计 14 秒 —— 足够熬过妙手侧的瞬时抖动，
+# 又不至于让用户觉得卡住。三次都失败才按真实失败处理。
+UPSTREAM_RETRY_BACKOFF = (2.0, 4.0, 8.0)
+
+
+def _is_upstream_transient(exc: BaseException) -> bool:
+    """是不是「等一会儿重试大概率能好」的上游瞬时故障。
+
+    认三种：
+      · `UPSTREAM_TIMEOUT`    —— 504 / 网关超时（本事故的主角）
+      · `UPSTREAM_RATE_LIMIT` —— 被打限流，等一会儿就好
+      · `UPSTREAM_ERROR` 且消息里带「超时 / timeout / 502 / 504」
+                             —— map_upstream_error 对 unreachable 也归这个码，
+                                但那种是连不上，重试也有意义（网络会恢复）
+
+    不认的：参数错、权限错、商品不存在 —— 那些重试多少次都一样。
+    """
+    if not isinstance(exc, errors.AppError):
+        return False
+    code = str(getattr(exc, "code", "") or "")
+    if code in (errors.UPSTREAM_TIMEOUT, errors.UPSTREAM_RATE_LIMIT):
+        return True
+    if code == errors.UPSTREAM_ERROR:
+        text = str(getattr(exc, "message", "") or exc).casefold()
+        return any(word in text for word in
+                   ("超时", "timeout", "timed out", "502", "503", "504",
+                    "unreachable", "连不上", "响应超时"))
+    return False
+
 COPY_BATCH_SIZE = 100
 
 
@@ -70,6 +242,29 @@ def create(db: Session, body: dict[str, Any], account_id: int, operator_id: int 
         raise errors.validation("请确认认领", field="confirm")
     if not str(body.get("shopId") or "").strip():
         raise errors.validation("请选择目标店铺", field="shopId")
+    # ## 只做本地校验，不联网（2026-12-11）
+    #
+    # 负责人：「怎么可能多一秒，这种东西明明是可以别的处理显示出来就可以，
+    # 为什么还要加一秒」。
+    #
+    # 对。认领本身已经够慢（7 秒/件），再在提交路径上同步拉一次店铺列表
+    # 是纯浪费 —— 而且**用户看到店铺下拉框的那一刻**才是需要最新的时刻，
+    # 提交时才发现列表变了已经没有意义。
+    #
+    # 所以刷新放在展示路径（前端打开店铺选择器时异步回源，见
+    # `web/src/features/stores.ts` 的 refreshShops），这里只做本地校验：
+    # 用已经同步好的缓存判断 shopId 是否属于该账号，不产生任何上游请求。
+    from services import account_service as _accounts
+
+    account = db.get(Account, account_id)
+    if account is not None:
+        # 缓存为空（新账号/测试环境）时放行，避免把正常认领拦死
+        known_shops = _accounts.cached_shops(account)
+        if known_shops and not any(
+                str(row.get("shopId")) == str(body["shopId"]) for row in known_shops):
+            raise errors.validation(
+                f"店铺 {body['shopId']} 不在账号「{account.name}」下，"
+                "请重新选择店铺", field="shopId")
     items = body.get("items") or []
     ids = [str(item.get("warehouseId") or "").strip() for item in items]
     if not ids or any(not value.isdigit() for value in ids):
@@ -99,6 +294,77 @@ def create(db: Session, body: dict[str, Any], account_id: int, operator_id: int 
     db.add_all([BatchItem(batch_id=batch.id, detail_id=value, status="pending") for value in ids])
     db.flush()
     return batch
+
+
+def _mark_item_carrier(item: "BatchItem", detail_id: int) -> None:
+    """把上游刚建出来的载体 ID 记到这行上（2026-12-11）。
+
+    ## 为什么必须落库（负责人原话）
+
+    「批次里面如果成功覆盖的就会打上标记，而失败和没有开始覆盖的都没有，
+    下次继续恢复任务的时候就会把前面失败的和没有做完的全部弄完，
+    其次没有建出来的载体还是接着弄懂吗，我要的以后也没问题懂吗」
+
+    现场事故：607 件跑成 397 成功，采集箱却有 500 条。差额 103 条是
+    「建出来了但没覆盖成功」的空壳载体 —— 之前批次表不存载体 ID，
+    续跑时无从得知哪些已经建好，只能全部重建，越跑采集箱越脏。
+
+    空壳载体本身是可以覆盖的（它天生就是拿来覆盖的），
+    所以记下来之后续跑直接复用，不再重复建。
+    """
+    if item is None:
+        return
+    item.carrier_id = int(detail_id)
+    item.carrier_stage = "built"
+
+
+def _item_carrier_candidates(db: Any, batch_id: str) -> dict[int, list[int]]:
+    """续跑时取出「已经有载体」的商品：{成品序号: [载体ID, ...]}。
+
+    返回的 key 是成品在 `source_items` 里的下标，值是那一件可复用的载体 ID
+    列表（一般只有 1 个；多出来的历史残留也一并交出去，让覆盖逻辑自己挑）。
+    """
+    from models.batch import BatchItem as _Item
+
+    rows = (db.query(_Item)
+            .filter(_Item.batch_id == batch_id, _Item.carrier_id.isnot(None))
+            .all())
+    out: dict[int, list[int]] = {}
+    for row in rows:
+        if row.carrier_id:
+            out.setdefault(int(row.carrier_id), [])
+    return out
+
+
+def _mark_items_covered(db: Any, item_ids: list[int], succeeded: set, chunk: list) -> None:
+    """把「已覆盖成功」的商品标成 carrier_stage="covered"（2026-12-11）。
+
+    `succeeded` 里装的是成功那几件的标识（warehouseId），与 `item_ids`
+    按下标一一对应。标记失败只记日志，不影响主流程 —— 记账不该拖垮认领。
+
+    **不能在这里 commit / rollback**：调用方刚拿到的 `succeeded` 还要用来
+    判定 unknown outcome，而 `db.rollback()` 会把同一事务里刚写下的
+    BatchItem 状态（matched / stop 标志）一起回滚掉，表现为「上游已经
+    报超时了，下一块却还在继续跑」。只 flush，让调用方统一提交。
+    """
+    from models.batch import BatchItem as _Item
+
+    if not item_ids or not succeeded:
+        return
+    try:
+        for offset, raw in enumerate(chunk):
+            if offset >= len(item_ids):
+                break
+            key = str(raw.get("warehouseId") or raw.get("id") or "")
+            if key not in succeeded and offset not in succeeded:
+                continue
+            row = db.get(_Item, item_ids[offset])
+            if row is not None:
+                row.carrier_stage = "covered"
+        db.flush()
+    except Exception:  # noqa: BLE001 - 记账失败不能拖垮主流程
+        logger.warning("标记覆盖状态失败 items=%s", item_ids, exc_info=True)
+
 
 
 def continue_job(db: Session, batch_id: str, account_id: int,
@@ -131,19 +397,51 @@ def continue_job(db: Session, batch_id: str, account_id: int,
     if source.status in {"pending", "running"}:
         raise errors.busy("这个任务还在跑，等它结束再继续", batchId=batch_id)
     items = batch_service.items_of(db, batch_id)
-    pending_ids = [str(item.detail_id) for item in items
-                   if item.status in {"pending", "running"}]
+    # ## 续跑口径（2026-12-11 按负责人要求重写）
+    #
+    # 负责人原话：「批次里面如果成功覆盖的就会打上标记，而失败和没有开始
+    # 覆盖的都没有，下次继续恢复任务的时候就会把前面失败的和没有做完的
+    # 全部弄完，其次没有建出来的载体还是接着弄懂吗，我要的以后也没问题懂吗」
+    #
+    # 旧口径只捡 `pending`，`failed` 一律不碰 —— 理由是「结果未知可能已建出
+    # 草稿，重跑会重复」。但结果是：那 3 件永远卡住，用户得手工去采集箱认。
+    #
+    # 新口径：`pending` 和 `failed` 都续跑，但要区分「载体建出来了没有」：
+    #   · 已建出载体（carrier_id 有值）→ 续跑时**直接复用那个草稿**重新覆盖，
+    #     不重建 → 不会多出重复草稿，所以重跑是安全的
+    #   · 没建出载体 → 正常建，跟第一次一样
+    #
+    # 这样「结果未知」不再需要用户去采集箱逐条核对：载体 ID 就是核对结果。
+    resumable = [item for item in items
+                 if item.status in {"pending", "running", "failed"}]
+    pending_ids = [str(item.detail_id) for item in resumable]
     if not pending_ids:
         raise errors.validation(
-            "没有可继续的商品：剩下的都是已成功或结果未知的。"
-            "结果未知的那些请先到采集箱核对", field="batchId")
+            "没有可继续的商品：全部都已经成功了", field="batchId")
+    # 复用清单交给新批次：{detailId: carrierId}。
+    # 用 detail_id 做 key（而不是下标），因为新批次的 items 顺序可能不同。
+    reuse = {str(item.detail_id): int(item.carrier_id)
+             for item in resumable if item.carrier_id}
     body = {
         "confirm": True,
         "claimOnly": True,
         "shopId": source.shop_id,
         "items": [{"warehouseId": value} for value in pending_ids],
+        # 已建好的载体交给发布链路复用（见 carrier_service 的 reuse_carriers）
+        "reuseCarriers": reuse,
     }
-    return create(db, body, account_id, source.operator_id)
+    created = create(db, body, account_id, source.operator_id)
+    if reuse:
+        # 新批次的行也要带上载体 ID，否则再中断一次又丢了
+        by_detail = {str(item.detail_id): item
+                     for item in batch_service.items_of(db, created.id)}
+        for detail, carrier in reuse.items():
+            row = by_detail.get(detail)
+            if row is not None:
+                row.carrier_id = carrier
+                row.carrier_stage = "built"
+        db.commit()
+    return created
 
 
 def reap_stale(db: Session, *, account_id: int | None = None) -> int:
@@ -522,6 +820,73 @@ def run(batch_id: str) -> None:
         batch = batch_service.get(db, batch_id)
         if (batch.settings or {}).get("kind") != KIND:
             return
+        # ## 同一个 key 同一时刻只跑一个任务（2026-12-07）
+        #
+        # 负责人：「只要 key 正在进行任务，后面同一个 key 的任务就只能等
+        # 前一个任务结束才能进行」「后面的同一个 key 的任务要显示排队中」。
+        #
+        # 现场事故：账号 21（任秀俊）在 15:17:27 和 15:17:43 前后脚起了
+        # 两个批次（50 件 + 200 件），两条线程同时打同一个 app_key。
+        # 妙手对单个 key 有 QPS 配额，自己跟自己抢 → 触发
+        # 「下游服务响应超时」（504）→ 两个批次共 250 件全部失败。
+        #
+        # 同一 key 串行是唯一正确的做法：妙手的限流是按 app_key 算的，
+        # 同一 key 内部再怎么并行也不会更快，只会互相打死。
+        #
+        # 实现：拿一个按账号维度的会话级排他锁。拿不到就**等在队列里**
+        # （不是失败），并把阶段写成 queued_wait 让界面显示「排队中」。
+        # 前一个任务结束（事务提交/回滚）时锁自动释放，后一个立刻进。
+        account_lock = f"claim-job-account:{batch.account_id}"
+        wait_started = time.monotonic()
+        queued_notified = False
+        while True:
+            try:
+                # ## `blocking=False` 是必需的，不是可选优化（2026-12-07 事故）
+                #
+                # `hold_for_session` 默认 `blocking=True`，底层是
+                # `threading.Lock.acquire(blocking=True)` —— 它会**无限期阻塞**
+                # 在拿锁那一步，**不会抛 CONFLICT_BUSY**。
+                #
+                # 第一版这里漏传了 `blocking=False`，后果：
+                #   1. 下面 `except ... CONFLICT_BUSY` 那段是死代码，永远不执行；
+                #   2. 第二个任务线程卡在 acquire() 里，而它**已经开着数据库事务**
+                #      （`db` 会话已签出连接）→ 连接被这条线程一直占住；
+                #   3. 一个 200 件的认领要跑 20 分钟，这 20 分钟里那条连接
+                #      一直是 `idle in transaction`；
+                #   4. 排队的批次一多，连接池（20+30=50）被占干 →
+                #      所有 API 都在等连接、30 秒后超时 → **整站看起来卡死**。
+                #
+                # 这与今天下午那次「settings 行锁 1179 秒」是同一类故障：
+                # 锁的存活时间不该由上游响应时间决定，更不能把连接一起钉住。
+                #
+                # 传 `blocking=False` 后：抢不到立刻抛 CONFLICT_BUSY →
+                # 走下面的 rollback + sleep 重试，睡眠期间**不占连接**。
+                hold_for_session(db, [account_lock], blocking=False)
+                break
+            except errors.AppError as exc:
+                if str(getattr(exc, "code", "") or "") != errors.CONFLICT_BUSY:
+                    raise
+                waited = time.monotonic() - wait_started
+                if waited > ACCOUNT_QUEUE_MAX_SECONDS:
+                    raise errors.busy(
+                        f"同一妙手账号已有任务在运行超过 {int(waited)} 秒，"
+                        f"本任务排队超时，请稍后重试",
+                        batchId=batch_id) from None
+                if not queued_notified:
+                    logger.info("Claim job %s 排在账号 %s 已有任务之后（排队中）",
+                                batch_id, batch.account_id)
+                    queued_notified = True
+                db.rollback()
+                db.expire_all()
+                batch = batch_service.get(db, batch_id)
+                batch.settings = {**(batch.settings or {}), "progress": {
+                    **((batch.settings or {}).get("progress") or {}),
+                    "stage": "queued_wait",
+                    "waitSeconds": int(waited),
+                    "reason": "同一妙手账号已有任务在运行，排队等待"}}
+                batch.updated_at = now_ts()
+                db.commit()
+                time.sleep(ACCOUNT_QUEUE_STEP_SECONDS)
         # Repeated worker delivery must not copy the same batch twice.
         started = db.query(Batch).filter(
             Batch.id == batch_id, Batch.status == "pending").update(
@@ -532,6 +897,10 @@ def run(batch_id: str) -> None:
         db.refresh(batch)
         body = dict((batch.settings or {}).get("request") or {})
         source_items = body.get("items") or []
+        # 续跑复用清单：{warehouseId: 载体ID}（2026-12-11）
+        reuse_map: dict[str, int] = {
+            str(k): int(v)
+            for k, v in (body.get("reuseCarriers") or {}).items() if v}
         item_ids = [item.id for item in batch_service.items_of(db, batch_id)]
         # 跨组共享的类目树缓存（2026-12-01）。
         #
@@ -557,6 +926,9 @@ def run(batch_id: str) -> None:
         # while + 手动 `start += COPY_BATCH_SIZE` 之后，BUSY 分支的
         # `continue` 回到同一个 start，才是真正的「排队等锁再干活」。
         start = 0
+        # 上游瞬时故障的重试计数（2026-12-07）。每块独立计数：
+        # 一块成功后归零，下一块重新拥有完整的 3 次重试机会。
+        upstream_retries = 0
         while start < len(source_items):
             chunk = source_items[start:start + COPY_BATCH_SIZE]
             chunk_ids = item_ids[start:start + len(chunk)]
@@ -588,6 +960,34 @@ def run(batch_id: str) -> None:
                 # SQLite allows one writer, so retain its group boundaries.
                 if db.get_bind().dialect.name == "sqlite":
                     return
+                # ## 载体 ID 落库（2026-12-11）
+                #
+                # `carrier_created` 事件带着「这一件的载体建出来了」这个事实。
+                # 以前只把它记进 progress（给界面看的临时状态），批次表里
+                # 什么都不留 —— 于是覆盖失败/中断之后，谁都不知道那件商品
+                # 其实已经有草稿了，续跑只能重建，采集箱越堆越多（500 条）。
+                #
+                # 现在把载体 ID 直接写到对应的 BatchItem 上：
+                #   · carrier_id    = 上游草稿 ID
+                #   · carrier_stage = "built"（已建出，还没覆盖）
+                # 覆盖成功后再改成 "covered"（见下面的 succeeded 处理）。
+                # 续跑时 `continue_job` 读它 → `publish` → `collect_and_fill_carriers`
+                # 直接复用，不再复制。
+                if event.get("stage") == "carrier_created":
+                    try:
+                        index = int(event.get("sourceIndex") or 0)
+                        carrier = int(event.get("detailId") or 0)
+                        item_id = item_ids[index] if 0 <= index < len(item_ids) else None
+                        if item_id and carrier:
+                            row = db.get(BatchItem, item_id)
+                            if row is not None:
+                                _mark_item_carrier(row, carrier)
+                                # 只 flush 不 commit：commit 会放掉发布锁，
+                                # 而且会把调用方正在用的会话状态打断。
+                                db.flush()
+                    except Exception:  # noqa: BLE001 - 记账失败不能拖垮主流程
+                        logger.warning("记录载体 ID 失败 batch=%s event=%s",
+                                       batch_id, event, exc_info=True)
                 # `created` 必须放行（2026-11-30）：
                 #
                 # 认领是「先建空草稿（复制），再逐件写入」。复制阶段的进度
@@ -615,7 +1015,13 @@ def run(batch_id: str) -> None:
                                              "warehouseId", "created", "detailId",
                                              "built", "need", "attempt", "rounds", "elapsed",
                                              "link", "error", "reason", "commonId",
-                                             "copies", "sourceIndex", "deferred"}})
+                                             "copies", "sourceIndex", "deferred",
+                                             # 2026-12-08：永久错误（未授权采集源）要能
+                                             # 在进度里被前端读到，否则「没绑1688」只在
+                                             # 日志里出现，界面上什么都没有。
+                                             "permanent", "needAuth", "action",
+                                             "channel", "shopIndex", "shopTotal"}})
+
                 progress_db = SessionLocal()
                 try:
                     current = progress_db.get(Batch, batch_id)
@@ -631,6 +1037,10 @@ def run(batch_id: str) -> None:
                 finally:
                     progress_db.close()
             stop_after_chunk = False
+            # 上游明确回「结果未知」才需要真正停下（与「这块失败」不同）。
+            unknown_outcome_stop = False
+            # 命中永久错误（账号未授权采集源 / 应用被禁用）：整批停止并单独记账。
+            permanent_error = False
             unknown_message = "处理失败或结果未知，请先在采集箱核对"
             try:
                 # Recheck live membership/claims immediately before the upstream
@@ -654,15 +1064,23 @@ def run(batch_id: str) -> None:
                 # resulting ledger rows to the job owner.
                 result = publish_service.publish(
                     db, body, _log_operator_id=batch.operator_id, _claim_progress=report,
-                    _category_trees=category_trees)
+                    _category_trees=category_trees,
+                    _reuse_carriers=reuse_map)
                 succeeded, failure_messages, known_outcome = _claim_chunk_outcome(
                     result, chunk)
+                # 覆盖成功的标成 covered（2026-12-11）：与 carrier_stage="built"
+                # 一起构成「这件走到哪一步了」的完整状态。
+                #   built   = 载体建出来了，还没覆盖成功 → 续跑复用它的载体
+                #   covered = 已覆盖成功 → 续跑完全跳过
+                _mark_items_covered(db, item_ids[start:start + len(chunk)], succeeded, chunk)
                 if not known_outcome:
                     stop_after_chunk = True
+                    unknown_outcome_stop = True
                     logger.warning(
                         "Claim job %s batch at %s returned an unknown outcome",
                         batch_id, start)
                 db.commit()
+                upstream_retries = 0   # 本块成功，退避计数归零
             except Exception as exc:  # upstream outcome can be unknown; never retry automatically
                 db.rollback()
                 succeeded = set()
@@ -704,8 +1122,80 @@ def run(batch_id: str) -> None:
                         time.sleep(min(BUSY_WAIT_STEP_SECONDS, remaining))
                         # 不推进 start：while 循环会重跑同一块
                         continue
+                # ## 上游瞬时故障：退避重试同一块（2026-12-07）
+                #
+                # 负责人：「超时应该是暂停啊怎么可能是失败」「1 件超时那就等啊，
+                # 不超时继续啊，报错是为什么」。
+                #
+                # 原实现：任何非 BUSY 异常都走下面 → 整块全标 failed + break。
+                # 现场代价：12-07 那天妙手「下游服务响应超时」总共只出现 2 次，
+                # 却让 250 件商品（50 + 200）全部失败，全部要人工重跑。
+                #
+                # 现在：504 / 限流 / 连不上 这类**瞬时**错误退避重试同一块，
+                # 退避 2 / 4 / 8 秒。三次都失败才真的判失败。
+                # 不推进 start，`continue` 回到同一个 start 重跑。
+                if _is_upstream_transient(exc) and upstream_retries < len(UPSTREAM_RETRY_BACKOFF):
+                    delay = UPSTREAM_RETRY_BACKOFF[upstream_retries]
+                    upstream_retries += 1
+                    logger.warning(
+                        "Claim job %s 上游瞬时故障（第 %d/%d 次重试，%.0f 秒后）：%s",
+                        batch_id, upstream_retries, len(UPSTREAM_RETRY_BACKOFF),
+                        delay, exc)
+                    db.expire_all()
+                    batch = batch_service.get(db, batch_id)
+                    batch.settings = {**(batch.settings or {}), "progress": {
+                        **((batch.settings or {}).get("progress") or {}),
+                        "stage": "retrying_upstream",
+                        "retry": upstream_retries,
+                        "retryDelay": delay,
+                        "reason": str(getattr(exc, "message", "") or exc)[:160]}}
+                    batch.updated_at = now_ts()
+                    db.commit()
+                    time.sleep(delay)
+                    continue
                 stop_after_chunk = True
-                unknown_message = f"处理失败或结果未知，请先在采集箱核对：{exc}"[:500]
+                # ## 永久错误要**停下整条流水线**，不是只废这一块（2026-12-08）
+                #
+                # 现场：妙手账号 34（liuhaihua）没有授权「阿里1688」采集源，
+                # `fetch_items` 每次都回「未授权【阿里1688】，请先授权」。
+                # 原来这里只是 `stop_after_chunk = True` 然后继续下一块 ——
+                # 后面每一块的每一件都会以同样的方式失败，白跑几百次上游调用，
+                # 结果表里塞满一模一样的错误行。
+                #
+                # 这类错误的修复动作在**妙手后台**，跟商品数据无关：停下、把话
+                # 说清楚（carrier_service 给的文案已经写明「去哪个后台授权哪个
+                # 采集源」），让用户去授权，比继续跑有用。
+                if _is_permanent_error(exc):
+                    stop_after_chunk = True
+                    unknown_outcome_stop = True
+                    permanent_error = True
+                    unknown_message = str(getattr(exc, "message", "") or exc)[:500]
+                    # ★ 写进批次级 errors 和进度：这是**整个账号**的问题，
+                    # 不属于任何一件商品，只在 BatchItem.message 里说等于没人看得见
+                    # （2026-12-08 负责人：「这种各种各样的报错都要显示出来，
+                    # 这种没绑1688的也显示出来啊」）。
+                    permanent_detail = _permanent_error_record(exc)
+                    batch = batch_service.get(db, batch_id)
+                    errors_log = list(batch.errors or [])
+                    if not any(isinstance(row, dict) and row.get("kind") == "permanent"
+                               for row in errors_log):
+                        errors_log.append(permanent_detail)
+                    batch.errors = errors_log
+                    batch.settings = {**(batch.settings or {}), "progress": {
+                        **((batch.settings or {}).get("progress") or {}),
+                        "stage": "blocked",
+                        "permanent": True,
+                        "needAuth": bool(permanent_detail.get("needAuth")),
+                        "reason": permanent_detail["message"],
+                        "action": permanent_detail.get("action", ""),
+                        "fixedAt": ""}}
+                    batch.updated_at = now_ts()
+                    db.commit()
+                    logger.warning("Claim job %s 命中永久错误，整批停止：%s",
+                                   batch_id, unknown_message)
+                else:
+                    unknown_message = f"处理失败或结果未知，请先在采集箱核对：{exc}"[:500]
+
                 logger.warning("Claim job %s batch at %s failed", batch_id, start, exc_info=True)
             db.expire_all()
             batch = batch_service.get(db, batch_id)
@@ -725,10 +1215,32 @@ def run(batch_id: str) -> None:
             batch.results = rows
             batch.updated_at = now_ts()
             db.commit()
-            if stop_after_chunk:
+            # ## 一块失败不再中断整批（2026-12-07）
+            #
+            # 原来这里是：
+            #     if stop_after_chunk:
+            #         break
+            # 于是一次上游超时 → 整块废 → **后面几百件一件都不跑**。
+            # 现场：200 件的批次在第 0 块遇到一次 504，进度停在 100/200 就
+            # 以 failed 收尾，剩下 100 件从未被处理。
+            #
+            # 「停止」的原意是防止在未知状态下重复提交造成重复草稿 ——
+            # 那个顾虑只对**当前这块**成立（这块的上游结果确实未知）。
+            # 后面的块完全没碰过上游，没有任何理由不跑。
+            #
+            # 现在：本块如实记失败（让用户知道要核对哪些），然后继续下一块。
+            # 只有 `stop_after_chunk_unknown`（上游明确回「结果未知」）才真正
+            # 停下 —— 那种情况继续跑也不会让结果更清楚。
+            # 每块都要重置重试计数（2026-12-07）。
+            #
+            # 原来只在「本块成功」时归零。若某块 3 次重试后仍然失败，
+            # 计数停在 3，后面每一块都会**一次重试都不做**直接判失败 ——
+            # 一次持续的 504 会让整批后的所有块失去重试机会。
+            upstream_retries = 0
+            if unknown_outcome_stop:
                 break
-            # 只有真正处理完一块才推进；BUSY 等待走的是上面的 continue，
-            # 不会执行到这里，所以同一块会被重跑。
+            # 只有真正处理完一块才推进；BUSY 等待和上游重试走的是上面的
+            # `continue`，不会执行到这里，所以同一块会被重跑。
             start += COPY_BATCH_SIZE
         batch.status = (
             "failed"
@@ -738,6 +1250,10 @@ def run(batch_id: str) -> None:
         batch.finished_at = now_ts()
         batch.settings = {**(batch.settings or {}), "progress": {
             **(batch.settings or {}).get("progress", {}), "stage": batch.status}}
+        # 失败件没有可读原因时补一条兜底，保证「有失败就一定有话可说」。
+        # 负责人（2026-12-08）：「这种各种各样的报错都要显示出来」——
+        # 界面上不能出现「失败 3 件」但一个字原因都没有的卡片。
+        _ensure_failure_reason(db, batch, batch_id)
         db.commit()
     except Exception:
         db.rollback()
@@ -757,7 +1273,14 @@ def run(batch_id: str) -> None:
                 batch.results = rows
                 batch.current_index = len(rows)
                 batch.status = "failed"
-                batch.errors = [*(batch.errors or []), "任务中断，未处理商品仍为待处理"]
+                # 结构化记录（2026-12-08）：原来写的是纯字符串，
+                # 前端拿不到 kind / action，只能原样打印。
+                batch.errors = [*(batch.errors or []), {
+                    "kind": "interrupted", "code": "claim_interrupted",
+                    "message": "任务中断，入箱结果未知，请先到采集箱核对",
+                    "action": "到妙手采集箱核对已入箱的商品，再对没有入箱的重新认领。",
+                    "needAuth": False, "at": now_ts()}]
+
                 batch.finished_at = now_ts()
                 batch.updated_at = now_ts()
                 db.commit()

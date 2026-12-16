@@ -752,7 +752,13 @@ def accounts(db: DbSession) -> dict[str, Any]:
 
 @router.delete("/accounts/{account_id}", summary="删除已保存账号")
 def delete_account(account_id: str, db: DbSession,
-                   operator: AdminDep) -> dict[str, Any]:
+                   operator: OperatorDep) -> dict[str, Any]:
+    """删除已保存的连接（只删本地记录，不动机器人侧的妙手账号）。
+
+    2026-12-07：与 `rename_account` 同理，去掉管理员限制 ——
+    负责人的口径是「连接妙手这里谁都能改」。删掉本地一行连接记录
+    不会影响妙手侧的账号，其他人重新连接即可恢复。
+    """
     require_writable(db)
     with audit_service.guard(db, operator=operator, action="auth.disconnect",
                              target_kind="account", target_id=str(account_id)):
@@ -800,7 +806,23 @@ class RenameAccountRequest(BaseModel):
 
 @router.patch("/accounts/{account_id}", summary="重命名已保存的连接")
 def rename_account(account_id: str, payload: RenameAccountRequest, db: DbSession,
-                   operator: AdminDep) -> dict[str, Any]:
+                   operator: OperatorDep) -> dict[str, Any]:
+    """重命名连接。
+
+    ## 2026-12-07：去掉管理员限制
+
+    负责人反复反馈：「连接妙手里面为什么还是改不了名字还是没有权限」
+    「不要设置权限谁都能改到底要干什么，都改几次了」。
+
+    原来这里挂的是 `AdminDep`，学员/老师点「重命名」直接 403，界面又不显示
+    原因（按钮是有的，点了就报没权限）。而**改一个显示名**既不涉及凭据、
+    也不影响任何人的商品 —— 它只是把列表里那一行文字换个称谓，
+    真正的权限边界应该在「谁能用这个账号的密钥去操作妙手」，
+    那部分由 `account_binding` / `has_account_access` 管，与改名无关。
+
+    所以改成任何已登录用户都能改。审计照旧记录（action=auth.rename），
+    出问题仍然查得到是谁改的。
+    """
     require_writable(db)
     with audit_service.guard(db, operator=operator, action="auth.rename",
                              target_kind="account", target_id=str(account_id)):

@@ -688,11 +688,20 @@ def promote_to_product_zone(url: str, *, timeout: int = 30) -> str:
             except OSError:
                 logger.warning("派生图写入失败（不影响原图）：%s/%s", subdir, stem)
 
-        # 临时区的原文件可以删了：成品区已有同一份内容
-        # 删不掉就留着，14 天清理会自动收
-        if new_ext or target.exists():
-            with contextlib.suppress(OSError):
-                source.unlink()
+        # ## 临时区原文件暂时不删（2026-12-15）
+        #
+        # 原来这里 `source.unlink()`。问题：`image_store` 存图用的是**内容哈希**
+        # 文件名（`store-<digest>.jpg`），同一张图在多个商品之间共享 ——
+        # 商品 A 入库（promote）删掉 auto-temp 原件时，还停在自动化结果里的
+        # 商品 B 仍指着 auto-temp URL → 404。
+        #
+        # 实测 product 1081（未入成品仓库）有 5 张 store-*.jpg 404，
+        # 而同名文件在 products/ 里好好的 —— 被 1089 的 promote 删了。
+        #
+        # 现在保留原件；真占用空间时由每日清理按「数据库是否还引用」决定，
+        # 被引用的（含 1081 这种还在自动化结果里的）会自动跳过。
+        # 删源文件是纯优化，不能以「让别的商品挂图」为代价。
+        _ = (new_ext, target)
 
         return product_base + final_name
     # 远程模式：用 SFTP 读回来再传到成品区
@@ -866,6 +875,29 @@ def promote_payload_images(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return report
 
+    # 本次搬运产生的「旧地址 → 新地址」映射（2026-12-07）。
+    #
+    # ## 为什么需要它：白名单式替换必然漏
+    #
+    # `promote_to_product_zone()` 把文件搬进成品区后会**删掉临时区原件**
+    # （`source.unlink()`）。所以「URL 有没有跟着换」直接决定商品挂不挂图：
+    # 漏掉任何一处引用，那处就永久 404。
+    #
+    # 现场（2026-12-07 负责人：「成品仓库采集到妙手采集箱，为什么里面的图片
+    # 全部是裂图」）：nginx 日志里 98 个 auto-temp 图片 404，请求方是阿里云
+    # 的妙手抓图机；而那 98 个文件**在 products/ 里都好好地存在**。
+    # 也就是文件搬成功了、地址没换 —— 26 件成品仓商品的引用停在临时区。
+    #
+    # 历史上已经踩过两次同类坑（本文件 2026-11-19 的 SKU 图、
+    # 2026-12-01 的 colorMap），每次都是「再补一个字段」。补到第 5 个字段
+    # 还是可能漏第 6 个（payload 结构由妙手决定，我们无法穷举）。
+    #
+    # 所以改成双保险：
+    #   1. 保留下面按字段的精确替换（它知道每个字段的语义）；
+    #   2. 最后再对**整份 payload 递归做字符串替换**，用本次收集到的映射
+    #      把所有残留的旧地址换掉。这一层不依赖字段名，任何嵌套结构都覆盖。
+    _renames: dict[str, str] = {}
+
     def _swap(url: str) -> str:
         # 只处理「确实在临时区」的地址。上游地址（cbu01 等）和已经在成品区的
         # 一律原样返回 —— 碰它们会把 payload 里的图片地址改成别的东西，
@@ -883,6 +915,7 @@ def promote_payload_images(payload: dict[str, Any]) -> dict[str, Any]:
         new = promote_to_product_zone(url)
         if new and new != url:
             report["moved"] += 1
+            _renames[url] = new          # 记下来，末尾做整份 payload 兜底替换
             _ensure_derived(new)
         elif new:
             report["failed"] += 1
@@ -956,7 +989,49 @@ def promote_payload_images(payload: dict[str, Any]) -> dict[str, Any]:
                         _swap(url) if isinstance(url, str) else url for url in multi]
                 elif isinstance(multi, str) and multi:
                     entry["imgUrls"] = _swap(multi)
+
+    # ## 兜底：整份 payload 递归替换（2026-12-07）
+    #
+    # 上面按字段的替换覆盖了我们已知的 5 个位置，但 payload 的结构由妙手
+    # 决定，随时可能多出第 6 个放图地址的字段。而 `promote_to_product_zone`
+    # 已经把临时区原件删了 —— 漏一处就是一处永久 404（妙手抓图机拿到 404，
+    # 采集箱里显示裂图）。
+    #
+    # 这里用本次真正发生的 `旧地址 → 新地址` 映射，对整份 payload 做递归
+    # 字符串替换：不认字段名，任何嵌套的对象/数组/字符串都会被扫到。
+    # 只替换「确实搬过的地址」，其它（上游 cbu01 地址、已在成品区的）原样不动。
+    if _renames:
+        _rewrite_all(payload, _renames)
     return report
+
+
+def _rewrite_all(node: Any, renames: dict[str, str], depth: int = 0) -> Any:
+    """把 node 里所有出现过的旧地址换成新地址（递归，原地改）。
+
+    只做字符串级 `str.replace`，不理解结构 —— 这正是它的价值：
+    无论 payload 怎么嵌套、字段叫什么，只要里面写着那个旧地址就会换掉。
+    """
+    if depth > 24:                      # 防御异常深的结构
+        return node
+    if isinstance(node, str):
+        text = node
+        for old, new in renames.items():
+            if old and old in text:
+                text = text.replace(old, new)
+        return text
+    if isinstance(node, list):
+        for index, item in enumerate(node):
+            replaced = _rewrite_all(item, renames, depth + 1)
+            if replaced is not item:
+                node[index] = replaced
+        return node
+    if isinstance(node, dict):
+        for key in list(node.keys()):
+            replaced = _rewrite_all(node[key], renames, depth + 1)
+            if replaced is not node[key]:
+                node[key] = replaced
+        return node
+    return node
 
 
 def upload_image(path: str | Path, *, timeout: int = 30, zone: str = "auto") -> str:

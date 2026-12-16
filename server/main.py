@@ -303,11 +303,19 @@ async def lifespan(_app: FastAPI):
 
     recover_interrupted_on_startup()
     from db.session import SessionLocal
-    from services.automation_run_service import recover_interrupted_runs_on_startup
+    from services.automation_run_service import (
+        recover_abandoned_queued_items,
+        recover_interrupted_runs_on_startup,
+    )
     from services.operator_service import migrate_legacy_tokens
 
     with SessionLocal() as db:
         recover_interrupted_runs_on_startup(db)
+        db.commit()
+    # 再收尾「执行端已退出但项还挂着 queued」的残留（2026-12-05）。
+    # 只处理批次已结束的情况；批次还在 running 时 queued 是正常等待队列。
+    with SessionLocal() as db:
+        recover_abandoned_queued_items(db)
         db.commit()
     with SessionLocal() as db:
         migrate_legacy_tokens(db)

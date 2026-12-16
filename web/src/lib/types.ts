@@ -1235,14 +1235,35 @@ export interface BatchResultRow {
   shopId?: string;
 }
 
-/** batch.errors 里的一条（后端只保留最近 50 条） */
+/**
+ * batch.errors 里的一条。
+ *
+ * 老后端只存「纯字符串」或 `{detailId, message, attempt, at, unknownResult}`；
+ * 2026-12-08 起后端写结构化记录（kind=permanent/failure/interrupted），
+ * 目的是让**账号级**错误（例如没授权「阿里1688」采集源）直接显示在卡片上，
+ * 不必点「查看明细」。两种形状并存，所以除了 message 全部可选，
+ * 渲染时用 `batchErrorText()` 统一取文案。
+ */
 export interface BatchErrorRow {
-  detailId: string;
+  /** permanent = 账号/授权类（去妙手后台修）；failure = 逐件失败；interrupted = 任务中断 */
+  kind?: "permanent" | "failure" | "interrupted" | string;
+  code?: string;
   message: string;
-  attempt: number;
+  /** 该做什么，直接上屏 */
+  action?: string;
+  /** true = 必须重新授权/绑定采集源，重试无用 */
+  needAuth?: boolean;
+  /** 缺授权的采集渠道（阿里1688 / 淘宝 …） */
+  channel?: string;
+  /** 上游原文，排查用，不直接给人看 */
+  upstream?: string;
+  failedCount?: number;
   at: number;
+  /** 老字段：老后端逐件失败记录 */
+  detailId?: string;
+  attempt?: number;
   /** true = 上一次提交结果未知，重跑前必须先去妙手核对 */
-  unknownResult: boolean;
+  unknownResult?: boolean;
 }
 
 /** 逐件处理参数，键名与 /collect-box/{id}/process 的 ProcessRequest 对齐 */
@@ -1310,6 +1331,22 @@ export interface BatchSettings {
     attempted?: number;
     /** 发布任务：本轮已成功 / 已失败的件数 */
     succeeded?: number;
+    /**
+     * 永久错误信号（2026-12-08）。
+     *
+     * `stage=blocked` + `permanent=true` 表示整批停下等人处理：妙手账号没授权
+     * 采集源（如「阿里1688」）时，`fetch_items` 每条链接都会失败，继续跑只是
+     * 空转。`reason` / `action` 是给人看的结论与动作，`channel` 是缺授权的渠道。
+     */
+    permanent?: boolean;
+    needAuth?: boolean;
+    reason?: string;
+    action?: string;
+    channel?: string;
+    /** 那条失败链接（排查用） */
+    link?: string;
+    /** 逐件失败的一行原因（`link_failed` / `copy_deferred` 等） */
+    error?: string;
   };
 }
 

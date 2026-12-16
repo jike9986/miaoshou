@@ -54,6 +54,7 @@ from services import (
 )
 from services.account_service import (
     account_client,
+    cached_shops,
     map_upstream_error,
     require_shop,
 )
@@ -1098,8 +1099,13 @@ def publish(db: Session, payload: Mapping[str, Any], *,
             operator_id: int | None = None,
             _log_operator_id: int | None = None,
             _claim_progress: Callable[[dict[str, Any]], None] | None = None,
-            _category_trees: dict[str, Any] | None = None) -> dict[str, Any]:
+            _category_trees: dict[str, Any] | None = None,
+            _reuse_carriers: dict[str, int] | None = None) -> dict[str, Any]:
     """POST /publish。发布不可撤销，所有守卫都在这里。
+
+    `_reuse_carriers`（2026-12-11）：`{warehouseId: 载体ID}`。认领任务续跑时
+    由 `claim_job_service.continue_job` 传入 —— 上一轮已经建出草稿、只是没
+    覆盖成功的那部分商品，直接用原草稿重新覆盖，不再复制新的。
 
     学员可发布本人已认领的成品，或本人匹配自动化任务已核验的处理结果。
     定时任务（schedule_service.run_due）不传 operator_id，不属于学员发布。
@@ -1381,6 +1387,20 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                     # 没给就让 collect_and_fill_carriers 本批自建。
                     if _category_trees is not None:
                         progress_options["category_trees"] = _category_trees
+                    # 续跑复用已建好的载体（2026-12-11）：认领任务续跑时，
+                    # 上一轮「建出草稿但没覆盖成功」的那部分商品不该重建 ——
+                    # 空壳载体天生就是拿来覆盖的。见 claim_job_service.continue_job。
+                    if _reuse_carriers:
+                        # 键要换成「本组 payload 下标」：调用方的 key 是
+                        # 全局 warehouseId，这一组只包含其中一部分商品。
+                        local_reuse: dict[int, int] = {}
+                        for local_index, entry in enumerate(entries):
+                            value = str(entry.get("warehouseId") or "")
+                            carrier = _reuse_carriers.get(value)
+                            if carrier:
+                                local_reuse[local_index] = int(carrier)
+                        if local_reuse:
+                            progress_options["reuse_carriers"] = local_reuse
                     # 妙手接口偶发超时（下游服务响应慢/限流）时重试 2 次。
                     # 定时任务在后台跑，没人看着重试，一次超时就让整轮失败
                     # 体验很差；这里自己退避重试，把偶发问题吃掉。
@@ -1399,17 +1419,34 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                                 "载体全部写入失败")
                         except carrier_service.CarrierError as exc:
                             last_error = exc
+                            # 永久错误（采集源未授权 / 应用被禁用 / 令牌失效）
+                            # 重试三次只是把 3 秒 ×3 的等待白烧掉，而且报出来的
+                            # 还是「失败」而不是「去授权」（2026-12-08：
+                            # 未授权【阿里1688】）。原样上抛，让外层用它自己的文案。
+                            if (exc.details or {}).get("permanent"):
+                                raise
                         if attempt < 2:
                             logger.warning(
                                 "载体重建失败（第 %d/3 次），3 秒后重试：%s",
                                 attempt + 1, str(last_error)[:120])
                             time.sleep(3)
+
                     if filled is None:
                         raise errors.unprocessable(
                             f"认领需要新建载体并写入商品，但失败了：{last_error}") from None
                 except carrier_service.CarrierError as exc:
+                    details = dict(exc.details or {})
+                    if details.get("permanent"):
+                        # 永久错误（采集源未授权）**不要把原文裹成「失败了」**：
+                        # 那一层包装会把「去妙手后台授权 1688 采集源」这句
+                        # 可执行的话变成一句没用的「失败了」（2026-12-08）。
+                        raise errors.AppError(
+                            errors.CARRIER_UNAVAILABLE,
+                            str(exc), status=422,
+                            details=details) from None
                     raise errors.unprocessable(
                         f"认领需要新建载体并写入商品，但失败了：{exc}") from None
+
                 rebuilt = [str(v) for v in (filled.get("saved") or [])]
                 claimed_ids = rebuilt
                 filled_sources = filled.get("savedSources") or []

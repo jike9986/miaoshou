@@ -94,7 +94,114 @@ SEED_WORDS = (
     "微信", "加微信", "微信号", "QQ", "加QQ", "电话", "手机号", "WhatsApp",
     "whatsapp", "Telegram", "LINE", "扫码", "扫一扫", "二维码", "私聊",
     "站外", "线下交易", "转账", "支付宝",
+    # --- 跨境身份 / 区域风格定位词（2026-12-07 新增）---
+    #
+    # 负责人：「为什么还有很多跨境、韩式的词翻译成英语了，为什么自动化处理
+    # 没有过滤这些词」。
+    #
+    # 这类词共同点：**描述的是供应链身份或风格模仿，不是商品本身**。
+    # 买家在马来西亚/菲律宾搜「kasut sukan」（运动鞋），不会搜
+    # 「versi Korea」（韩国版本）—— 留着只会浪费标题字符、降低相关性，
+    # 部分平台还把它当「虚假原产地暗示」判违规。
+    #
+    # 之前只在数据库词库里靠人工逐条补，而自动化路径只吃数据库词库
+    # （`transform_service` 传的是 DB 的 remove 词），所以新词永远漏。
+    # 现在放进 SEED_WORDS —— 启动时自动写库，不需要人工配置。
+    #
+    # 三种语言都列：中文是处理前的原文，英文/马来文是翻译后的残留。
+    # 历史数据里已经翻成外语的部分由 `clean_title_residue.py` 回扫清理。
+    "跨境", "跨境专供", "跨境款", "外贸", "外贸款", "出口", "出口单",
+    "内销", "韩式", "韩版", "韩国", "韩国版", "日式", "日版", "日本版",
+    "欧美", "欧美风", "英伦", "英伦风", "ins风", "ins风格", "ins款",
+    "网红同款", "网红款", "抖音同款", "快手同款", "小红书同款", "拼多多同款",
+    "淘宝同款", "爆款同款", "直播同款",
+    # 国家/区域风格：这一类不是「补几个词」，而是**整族**列全。
+    # 只列韩/日/欧美时，法式、意式、美式照样漏（负责人 2026-12-07
+    # 复检时抓到 `gaya Perancis`）。风格来源对买家没有信息量，
+    # 且暗示原产地 —— 全部清掉。
+    "法式", "法国", "意式", "意大利", "德式", "德国", "美式", "美国",
+    "英式", "英国", "泰式", "泰国", "越式", "越南", "西班牙", "葡萄牙",
+    "荷兰", "瑞典", "瑞士", "北欧", "地中海", "法式复古", "美式复古",
+    "cross-border", "cross border", "crossboard", "foreign trade",
+    # 词组放在单词前面会被 `clean_title` 的「长词优先」排序自动处理，
+    # 但这里仍按语义成组列出，便于人工核对。
+    "gaya british", "gaya inggeris", "gaya eropah", "gaya amerika",
+    "gaya korea", "gaya jepun", "versi korea", "versi jepun",
+    "gaya perancis", "gaya itali", "gaya jerman", "gaya sepanyol",
+    "gaya thai", "gaya vietnam", "gaya nordic", "gaya skandinavia",
+    "korean style", "korea style", "korean version", "korea version",
+    "japanese style", "japan style", "instagram style", "ins style",
+    "ins fashion", "european style", "american style", "british style",
+    "french style", "italian style", "german style", "spanish style",
+    "thai style", "vietnamese style", "nordic style", "scandinavian style",
+    "english style", "export only", "domestic sales",
+    "yang popular",
+    "ins", "instagram", "korean", "japanese", "european", "american", "british",
+    "overseas", "japan", "rentas sempadan", "merentas sempadan",
+    "perancis", "itali", "jerman", "sepanyol", "skandinavia",
+    "french", "italian", "german", "spanish", "vietnamese", "nordic",
+    # --- 工厂 / 批发 / 直销（马来文与英文原形）---
+    #
+    # 「kilang」「borong」是上面 `厂家直销/批发` 那组词的马来文对应写法。
+    # 翻译之后中文词已经不在，必须按译文再列一遍才删得掉
+    # （负责人 2026-12-07 复检抓到 `harga kilang`、`dijual secara borong`）。
+    "kilang", "harga kilang", "keluaran kilang", "terus dari kilang",
+    "borong", "stok borong", "jualan borong", "jualan terus",
+    "dijual secara borong",
 )
+
+
+# ---------------------------------------------------------------------------
+# 「风格 + 地区」组合词（2026-12-07）
+#
+# ## 为什么用生成而不是手写
+#
+# 负责人：「我想要的是源码处理而不是补丁打补丁」。
+#
+# 第一版手写了 `gaya korea` / `gaya jepun`，复检立刻抓到
+# `bergaya Korea`、`rekaan Korea`、`Kasual Ins`、`gaya ins` 全漏 —— 因为
+# 马来语的「风格」有 gaya / bergaya / rekaan / versi / corak 五种写法，
+# 地区又有十几个，手写就是 N×M 张清单，永远补不完。
+#
+# 这里改成**程序生成**：风格前缀 × 地区名 × 风格后缀，一次覆盖所有组合。
+# 以后新增地区只改 `_REGION_NAMES`，不用再碰清单。
+# ---------------------------------------------------------------------------
+
+# 地区/国别（马来文 + 英文 + 中文拼音式写法都列上，因为译文中都会出现）
+_REGION_NAMES = (
+    "korea", "korean", "jepun", "japan", "japanese",
+    "perancis", "french", "itali", "italian",
+    "jerman", "german", "sepanyol", "spanish",
+    "british", "inggeris", "english",
+    "amerika", "american", "eropah", "european",
+    "thai", "vietnam", "vietnamese", "nordic", "skandinavia",
+    "arab", "afrika", "african",
+)
+
+# 马来语的「风格」前缀：gaya（风格）、bergaya（有…风格的）、
+# rekaan（设计）、versi（版本）、corak（花样）、fesyen（时尚）
+_STYLE_LEADS = ("gaya", "bergaya", "rekaan", "versi", "corak", "fesyen")
+
+# 英文的「风格」后置词：Korean style / Korean version / Korean design
+_STYLE_TAILS = ("style", "version", "design", "fashion", "type")
+
+
+def _style_combinations() -> tuple[str, ...]:
+    """生成「风格词 + 地区」的所有组合，供 SEED_WORDS 使用。"""
+    out: list[str] = []
+    for lead in _STYLE_LEADS:
+        for region in _REGION_NAMES:
+            out.append(f"{lead} {region}")
+    for region in _REGION_NAMES:
+        for tail in _STYLE_TAILS:
+            out.append(f"{region} {tail}")
+    return tuple(dict.fromkeys(out))
+
+
+# 地区名本身也要删：`sesuai untuk kegunaan di Jepun dan Korea`
+# （适用于日本和韩国）既没有信息量又暗示原产地。负责人 2026-12-07 复检时
+# 就剩这一条 —— 之前只删了 `gaya X` 组合，没删裸地区名。
+SEED_WORDS = SEED_WORDS + _style_combinations() + _REGION_NAMES
 
 
 def normalize(word: Any) -> str:
@@ -813,9 +920,39 @@ def clean_title(title: str, words: Iterable[tuple[str, str]]) -> tuple[str, list
         removed.append(normalized)
     # 删词后常留下空括号/空分隔符（【包邮】→【】），一并清掉
     text = re.sub(r"[【\[（(]\s*[】\]）)]", " ", text)
+    # 删词后残留的悬空虚词（2026-12-07）。
+    #
+    # 起因：删掉「gaya British」后句子变成「... untuk wanita, yang popular di ,
+    # koleksi 2026」—— `gaya`/`yang`/`di` 这些虚词前面没了修饰对象，读起来是病句。
+    # 凡是虚词后面紧跟标点或结尾，说明它已经落单，一并删掉。
+    #
+    # 只处理这几种结构助词/介词，且**必须在标点前**才删：
+    # 正常句子里「kasut untuk wanita」的 `untuk` 后面是名词，不会被误删。
+    # 顺序很重要：这一条必须在下面的分隔符折叠**之前**跑，
+    # 否则删完虚词会留下「, ,」这种双标点（折叠已经跑过了）。
+    #
+    # 必须**反复跑到稳定**（最多 4 轮）：
+    # `di Jepun dan Korea ,` 里 `Jepun`/`Korea` 先被清成空格，剩下
+    # `di  dan  ,`。一遍扫描时 `di` 后面紧跟的是 `dan` 不是标点，抓不到；
+    # 删掉 `dan` 之后 `di` 才落单。单遍处理永远留一个尾巴
+    # （2026-12-07 复检：pid=948 最后剩的就是这个 `di`）。
+    _DANGLING = re.compile(
+        r"(?:^|(?<=[\s,，;；:：]))(?:yang|di|dan|atau|untuk|dengan|secara|gaya|"
+        r"versi|style|for|and|with|dijual|sesuai)\s*(?=[,，;；:：.。|]|$)",
+        re.IGNORECASE)
+    for _ in range(4):
+        collapsed = _DANGLING.sub("", text)
+        collapsed = re.sub(r"\s{2,}", " ", collapsed)
+        if collapsed == text:
+            break
+        text = collapsed
+    # 删词后标点前会留下空格（「kegunaan , kasut」→「kegunaan, kasut」）。
+    # 中文/马来文标点都不该有前置空格，统一收掉。
+    text = re.sub(r"\s+([,，;；:：.。])", r"\1", text)
     # 连写分隔符折成一个：「a,,b」→「a, b」
     text = re.sub(r"([,，;；:：|/-])(?:\s*[,，;；:：|/-])+",
                   lambda m: m.group(1) + " ", text)
+    text = re.sub(r"[,，;；:：]\s*(?=[,，;；:：])", "", text)
     text = re.sub(r"^[\s\-–—·|/\,，、]+|[\s\-–—·|/\,，、]+$", "", text)
     text = re.sub(r"\s{2,}", " ", text)
     # 妙手标题硬上限 255 字（2026-11-28）。

@@ -109,3 +109,6 @@ tools/source_match/.diag*.png
 .1688_api.json
 .1688_imgsearch*.png
 tools/source_match/.probe_cookie*.png
+
+# 本地临时审计产物（大、可重现，不进仓库）
+_audit/

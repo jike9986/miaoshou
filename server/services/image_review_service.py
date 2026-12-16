@@ -131,6 +131,56 @@ FACTORY_PHRASES = (
     "加微信", "微信", "WhatsApp", "Quality Assurance", "Best Price",
 )
 
+# ## 品牌名 / 他平台水印 / 绝对化用语（2026-12-08 补）
+#
+# 起因：负责人「产品上架店铺一直违规」，627 件全量体检后确认违规 18 件。
+# 而当时的词库只有「厂家宣传」和「尺码表」两类，下面这三类**全部漏判**：
+#
+#   id=855 图上 Dior           → classify_text 判 keep（放过）
+#   id=935 图上 taobao.com     → keep
+#   id=923 图上 Lazada/Shopee 平台墙 → keep
+#   id=493 图上 Pilihan Terbaik 金徽章 → keep
+#
+# 品牌侵权是**封店级**，比「厂家宣传」严重得多，必须单独判 remove。
+
+# 强商标：出现在图上即视为品牌侵权（无法举证授权）。
+# 只收大牌，避免把通用词误杀；比对时按独立词边界，`vans` 不会命中 `advance`。
+BRAND_WORDS = (
+    "nike", "adidas", "puma", "reebok", "under armour", "new balance",
+    "jordan", "yeezy", "converse", "vans", "asics", "skechers",
+    "louis vuitton", "gucci", "chanel", "dior", "prada", "hermes",
+    "burberry", "versace", "fendi", "balenciaga", "rolex", "cartier",
+    "apple", "iphone", "ipad", "airpods", "samsung", "xiaomi", "huawei",
+    "sony", "jbl", "bose", "beats", "dyson", "lego",
+    "barbie", "disney", "marvel", "pokemon", "nintendo", "supreme",
+    # 中文品牌/仿品术语
+    "耐克", "阿迪达斯", "香奈儿", "迪奥", "古驰", "爱马仕", "路易威登",
+    "普拉达", "巴黎世家", "卡地亚", "劳力士",
+)
+
+# 他平台引流：图上印这些等于把买家往别处引，平台零容忍。
+# `tiktok` 不列 —— 那是我们自己的平台。
+PLATFORM_WORDS = (
+    "1688", "taobao", "tmall", "lazada", "shopee", "amazon",
+    "aliexpress", "alibaba", "shein", "shopify", "ebay", "wish",
+    "pinduoduo", "jd.com", "淘宝", "天猫", "拼多多", "京东", "抖音",
+    "一键代发", "代发",
+)
+
+# 绝对化用语：无法举证即判虚假宣传。马来西亚 CPA 1999 也管。
+ABSOLUTE_WORDS = (
+    "terlaris", "terbaik", "paling murah", "paling bagus", "paling laku",
+    "pilihan terbaik", "no.1", "no 1", "nomor 1", "nombor 1", "number 1",
+    "number one", "best seller", "bestseller", "100% guaranteed",
+    "最畅销", "最好", "第一品牌", "销量第一", "国家级", "世界级",
+)
+# 纯数字评分徽章（`5.0` + 星）—— 伪造评分，同样不可举证。
+_FAKE_RATING = re.compile(r"\b5[.,]0\b\s*[★⭐]?|★★★★★", re.UNICODE)
+
+# 成串中文：单字多是 OCR 把图案/商标误读（实测 8/16 误报都是单字），
+# 所以门槛放在「连续 ≥3 个汉字」，那才是真的中文文案。
+_CHINESE_RUN = re.compile(r"[\u4e00-\u9fff]{3,}")
+
 # 尺码表 / 尺码图：这类图混进主图或详情图是废图——尺码对照表要作为
 # 「尺码图」单独挂字段，塞在展示图里既占位又误导买家（2026-11-09 负责人提出）。
 SIZE_CHART_PHRASES = (
@@ -143,17 +193,90 @@ SIZE_CHART_PHRASES = (
 _SIZE_RUN = re.compile(r"(?:\b\d{2}\b[\s,，/\n]*){4,}")
 
 
+def _brand_hit(text: str) -> str:
+    """返回命中的品牌名（空串表示没命中）。
+
+    按独立词边界比对：`vans` 不能命中 `advance`，`apple` 不能命中 `pineapple`。
+    含空格/点的短语（`under armour`、`jd.com`）直接子串判断。
+    中文品牌直接子串。
+    """
+    lower = text.lower()
+    for word in BRAND_WORDS:
+        if re.search(r"[\u4e00-\u9fff]", word) or re.search(r"[^a-z0-9]", word):
+            if word in lower:
+                return word
+        elif re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", lower):
+            return word
+    return ""
+
+
+def _platform_hit(text: str) -> str:
+    """返回命中的他平台引流词（空串表示没命中）。"""
+    lower = text.lower()
+    for word in PLATFORM_WORDS:
+        if re.search(r"[\u4e00-\u9fff]", word) or re.search(r"[^a-z0-9]", word):
+            if word in lower:
+                return word
+        elif re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", lower):
+            return word
+    return ""
+
+
+def _absolute_hit(text: str) -> str:
+    """返回命中的绝对化用语（空串表示没命中）。"""
+    lower = text.lower()
+    for word in ABSOLUTE_WORDS:
+        if re.search(r"[\u4e00-\u9fff]", word) or re.search(r"[^a-z0-9]", word):
+            if word in lower:
+                return word
+        elif re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", lower):
+            return word
+    if _FAKE_RATING.search(text):
+        return "伪造评分徽章"
+    return ""
+
+
 def classify_text(text: str) -> dict[str, Any]:
     """按 OCR 文本给处理建议。
 
-    keep（无中文）/ translate（有中文）/ remove（厂家宣传，整张删）/
-    review（空文本，或只识别到一个「一」疑似尺码横线）。
+    keep（无中文）/ translate（有中文）/ remove（厂家宣传、尺码图、
+    品牌侵权、他平台引流、绝对化用语）/ review（空文本，或只识别到一个
+    「一」疑似尺码横线）。
+
+    ## 判定顺序（2026-12-08 调整）
+
+    致命项优先，因为一条图上可能同时有多个问题：
+      1. 品牌侵权 —— 封店级，比什么都优先
+      2. 他平台引流 —— 平台零容忍
+      3. 厂家宣传 / 尺码图 —— 废图
+      4. 绝对化用语 —— 虚假宣传
+      5. 成串中文 —— 建议翻译
+      6. keep
+
+    原来只有 3、5 两类，1/2/4 全部漏判（实测 855 Dior、935 taobao、
+    923 平台墙、493 假徽章都被判 keep 放过）。
     """
     clean = re.sub(r"\s+", "", text or "")
     chinese = " ".join(CHINESE.findall(text or ""))
     if not clean:
         return {"action": "review", "reason": "图上没识别到文字，可保留或人工看图",
                 "hasChinese": None, "chineseText": ""}
+
+    # 1. 品牌侵权（最优先：既是品牌问题，也往往同时含中文）
+    brand = _brand_hit(text or "")
+    if brand:
+        return {"action": "remove", "reason": f"图上出现注册商标「{brand}」，无授权即品牌侵权",
+                "hasChinese": bool(CHINESE.search(text or "")), "chineseText": chinese,
+                "brandPhrases": [brand]}
+
+    # 2. 他平台引流
+    platform = _platform_hit(text or "")
+    if platform:
+        return {"action": "remove",
+                "reason": f"图上出现他平台引流「{platform}」，平台明令禁止",
+                "hasChinese": bool(CHINESE.search(text or "")), "chineseText": chinese,
+                "platformPhrases": [platform]}
+
     lower = clean.lower()
     hits = [phrase for phrase in FACTORY_PHRASES if phrase.lower() in lower]
     if hits:
@@ -167,16 +290,32 @@ def classify_text(text: str) -> dict[str, Any]:
                 "reason": "疑似尺码对照图：" + ("、".join(size_hits) or "密集尺码数字"),
                 "hasChinese": bool(CHINESE.search(text or "")), "chineseText": chinese,
                 "sizeChartPhrases": size_hits}
+
+    # 4. 绝对化用语 / 伪造评分
+    absolute = _absolute_hit(text or "")
+    if absolute:
+        return {"action": "remove",
+                "reason": f"图上绝对化用语/荣誉标「{absolute}」，无法举证即虚假宣传",
+                "hasChinese": bool(CHINESE.search(text or "")), "chineseText": chinese,
+                "absolutePhrases": [absolute]}
+
     if set(CHINESE.findall(text or "")) == {"一"}:
         # 尺码表里表示「不可选」的横线常被 OCR 认成「一」，别当中文标图
         return {"action": "review",
                 "reason": "仅识别到「一」，可能是尺码横线，请看图复核",
                 "hasChinese": True, "chineseText": chinese}
-    if CHINESE.search(text or ""):
-        return {"action": "translate", "reason": "识别到中文，发海外前建议翻译",
+    if _CHINESE_RUN.search(text or ""):
+        return {"action": "translate", "reason": "识别到中文文案，发海外前必须翻译",
                 "hasChinese": True, "chineseText": chinese}
-    return {"action": "keep", "reason": "未识别到中文，可直接使用",
-            "hasChinese": False, "chineseText": ""}
+    if CHINESE.search(text or ""):
+        # 单字/双字：多为 OCR 把图案、商标误读成汉字（实测 8/16 误报是这种），
+        # 不当中文标图，交人工看一眼即可。
+        return {"action": "review",
+                "reason": f"疑似单个汉字「{chinese[:6]}」，多为误读图案，请人工看图",
+                "hasChinese": True, "chineseText": chinese}
+    return {"action": "keep", "reason": "未识别到中文", "hasChinese": False,
+            "chineseText": ""}
+
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -314,6 +453,33 @@ _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_RUN_LOCK = threading.Lock()
 
 
+def _ocr_thread_limit() -> int:
+    """OCR 引擎每个进程用几个线程（2026-12-05）。
+
+    ## 为什么必须显式限制（服务器被拖死的根因之一）
+
+    `rapidocr/config.yaml` 里 `intra_op_num_threads: -1` 表示「让 onnxruntime
+    自己按核数决定」，实测每个进程开了 **19 个线程**。
+
+    而商品处理是 8 件并发（`_PROCESS_SLOTS`），每件起一个 OCR 子进程：
+
+        8 个商品 × 1 个子进程 × 19 线程 = 152 线程抢 4 个核
+
+    超卖 38 倍。线程之间抢 CPU、缓存全部失效，单张从 0.4 秒退化到 1.9 秒。
+    2026-12-05 16:55 实测：`ls /proc/PID/task | wc -l` = 19，load average 26.96，
+    CPU 92.4% us / 0% id —— 机器没有任何空闲，最后连 SSH 都抢不到 CPU。
+
+    ## 取值
+
+    子进程是**串行**处理一批图的（`for item in paths`），所以 1 个线程就够：
+    不需要进程内并行，需要的是「多个子进程之间的并行」。
+
+    1 = 每个子进程单线程，8 个进程 = 8 线程，超卖降到 2 倍，
+    比 152 线程好得多；真正的并行度交给进程数控制。
+    """
+    return max(1, int(_os.environ.get("AOHUANG_OCR_THREADS", "1") or 1))
+
+
 def _rapidocr_engine() -> Any:
     """惰性加载 RapidOCR（Linux/服务器端的 OCR 后端）。"""
     global _RAPIDOCR_ENGINE
@@ -324,7 +490,18 @@ def _rapidocr_engine() -> Any:
             return _RAPIDOCR_ENGINE
         from rapidocr import RapidOCR
 
-        _RAPIDOCR_ENGINE = RapidOCR()
+        # 显式钉住线程数，不吃 onnxruntime 的 -1（按核数自动开）。
+        # 8 个并发子进程 × 19 线程 = 152 线程抢 4 核，把整台机器拖死过。
+        threads = _ocr_thread_limit()
+        try:
+            _RAPIDOCR_ENGINE = RapidOCR(params={
+                "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+                "EngineConfig.onnxruntime.inter_op_num_threads": threads,
+            })
+            logger.info("RapidOCR 引擎已加载（线程数=%s）", threads)
+        except Exception as exc:  # noqa: BLE001 - 参数名变了也不能让 OCR 完全不可用
+            logger.warning("RapidOCR 线程数设置失败，退回默认：%s", exc)
+            _RAPIDOCR_ENGINE = RapidOCR()
         logger.info("RapidOCR 引擎已加载（服务器端 OCR 后端）")
         return _RAPIDOCR_ENGINE
 

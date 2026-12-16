@@ -7,6 +7,7 @@
 import { useMemo, useState } from "react";
 import { Folder } from "lucide-react";
 import { Dialog, Button, SkeletonRows } from "@/components/ui";
+import { RemoteImage } from "@/features/shared/RemoteImage";
 import type { GroupFacet } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 
@@ -214,18 +215,21 @@ export function ProductPickerDialog({
                     title={product.title}
                   >
                     <div className="aspect-square w-full bg-surface-hover">
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt=""
-                          loading="lazy"
-                          className="size-full object-cover"
-                        />
-                      ) : (
-                        <div className="grid size-full place-items-center text-2xs text-fg-muted">
-                          无图
-                        </div>
-                      )}
+                      {/* 2026-12-05：改用 RemoteImage，不再用裸 <img>。
+                          #
+                          # 现场：负责人截图里有两件商品图区一片空白 ——
+                          # 既不是「无图」文字，也不是裂图图标，就是空的。
+                          #
+                          # 根因：alicdn（cbu01.alicdn.com）对 Referer 做 ACL，
+                          # 带 Referer 的请求被拒。裸 <img> 从 aohuang888.com
+                          # 打开时会带上本页 Referer，于是图被拒；
+                          # 而这里又没写 onError，失败时浏览器只画一个破图占位，
+                          # 在 overflow-hidden 的方框里看起来就是「空白」。
+                          #
+                          # RemoteImage 统一带 referrerPolicy="no-referrer"，
+                          # 并处理 lazy/失败占位/回退 —— 其它页面（自动化选品、
+                          # 成品仓库）都在用它，只有这里漏了。 */}
+                      <RemoteImage src={cover || null} alt={product.title} eager={false} />
                     </div>
                     <span
                       className={cn(

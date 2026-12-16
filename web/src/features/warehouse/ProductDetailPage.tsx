@@ -229,6 +229,68 @@ export function ProductDetailPage() {
     );
   }, [product, payload, patchImages, detail]);
 
+  /** 删除一个规格值（颜色 / 尺码）。2026-12-05，负责人要求。
+   *
+   * 为什么需要：妙手侧一个商品自带 8 个颜色 SKU，程序只翻译不增删，
+   * 而本页原来只读展示 —— 多出来的颜色（Hijau Zaitun / Unta）没有任何入口删。
+   *
+   * 改的是 `payload.skuPropertyList` 里对应维度的 `attrValueList`：
+   * 按 `attrValue`（显示文本）匹配整项移除，其余维度原样保留。
+   *
+   * 走 PATCH /warehouse/{id}/images（`skuPropertyList` 字段），只改本地、
+   * 不推上游。**注意**：重新从妙手拉详情会带回原值 —— 要彻底去掉
+   * 必须同时去妙手后台删该 SKU。这一点在确认框里写明，不能让用户误以为
+   * 删了就永久没了。
+   */
+  const removeSkuValue = useCallback((dimName: string, label: string) => {
+    if (!product?.id || !payload) return;
+    const props = Array.isArray(payload.skuPropertyList)
+      ? (payload.skuPropertyList as Array<Record<string, unknown>>)
+      : [];
+    if (!props.length) return;
+    let removed = false;
+    const next = props.map((prop) => {
+      const name = String(prop.attrName ?? prop.propName ?? "").trim() || "规格";
+      if (name !== dimName) return prop;
+      const list = Array.isArray(prop.attrValueList) ? prop.attrValueList : [];
+      const kept = list.filter((value) => {
+        const item = (value ?? {}) as Record<string, unknown>;
+        const text = String(item.attrValue ?? "").trim();
+        if (text === label) {
+          removed = true;
+          return false;
+        }
+        return true;
+      });
+      return { ...prop, attrValueList: kept };
+    });
+    if (!removed) return;
+    if (!window.confirm(
+      `删除规格值「${label}」？\n\n` +
+      `只改本系统里的显示，不会同步到妙手后台。\n` +
+      `如果之后重新从妙手拉取详情，这个值会再回来 —— ` +
+      `要彻底去掉请同时去妙手后台删除该 SKU。`
+    )) return;
+    patchImages.mutate(
+      {
+        id: String(product.id),
+        patch: {
+          skuPropertyList: next,
+          confirm: true,
+          expectedRevision: product.revision,
+        },
+      },
+      {
+        onSuccess: () => {
+          toast.success(`已删除规格值「${label}」`);
+          void detail.refetch();
+        },
+        onError: (error) =>
+          toast.error("删除失败", { description: apiErrorMessage(error) }),
+      }
+    );
+  }, [product, payload, patchImages, detail]);
+
   // 当前类目的中文路径（product.categoryName 是叶子名，看不出层级）
   const categoryLabel = useMemo(() => {
     const cid = product?.cid;
@@ -705,26 +767,52 @@ export function ProductDetailPage() {
                               key={value.label}
                               className="flex w-20 flex-col items-center gap-1.5"
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (value.imageUrl) openInViewer(value.imageUrl);
-                                }}
-                                aria-label={`放大查看 ${value.label}`}
-                                className={cn(
-                                  "size-20 overflow-hidden rounded-sm border border-border bg-canvas-inset",
-                                  value.imageUrl && "transition-transform hover:scale-105 cursor-zoom-in"
-                                )}
-                                disabled={!value.imageUrl}
-                              >
-                                {value.imageUrl ? (
-                                  <RemoteImage
-                                    src={thumbImageUrl(value.imageUrl) || value.imageUrl}
-                                    fallbackSrc={value.imageUrl}
-                                    className="size-full object-cover"
-                                  />
-                                ) : null}
-                              </button>
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (value.imageUrl) openInViewer(value.imageUrl);
+                                  }}
+                                  aria-label={`放大查看 ${value.label}`}
+                                  className={cn(
+                                    "size-20 overflow-hidden rounded-sm border border-border bg-canvas-inset",
+                                    value.imageUrl && "transition-transform hover:scale-105 cursor-zoom-in"
+                                  )}
+                                  disabled={!value.imageUrl}
+                                >
+                                  {value.imageUrl ? (
+                                    <RemoteImage
+                                      src={thumbImageUrl(value.imageUrl) || value.imageUrl}
+                                      fallbackSrc={value.imageUrl}
+                                      className="size-full object-cover"
+                                    />
+                                  ) : null}
+                                </button>
+                                {/* 删除该规格值（2026-12-05）。
+                                    #
+                                    # 负责人原话：「这个颜色怎么删除为什么还有这种」——
+                                    # 妙手侧一个商品自带 8 个颜色 SKU，程序只翻译不增删，
+                                    # 而本页原来只读展示，没有任何删除入口。
+                                    #
+                                    # 删的是 payload.skuPropertyList 里这个 attrValue，
+                                    # 走 PATCH /warehouse/{id}/images（只改本地，不推上游）。
+                                    # 注意：重新从妙手拉详情会带回原值，除非妙手侧也删。 */}
+                                <button
+                                  type="button"
+                                  onClick={() => removeSkuValue(dimension.name, value.label)}
+                                  disabled={patchImages.isPending}
+                                  aria-label={`删除规格值 ${value.label}`}
+                                  title={`删除「${value.label}」`}
+                                  className={cn(
+                                    "absolute -right-1.5 -top-1.5 grid size-5 place-items-center rounded-full",
+                                    "border border-border bg-surface text-fg-muted shadow-1",
+                                    "transition-colors hover:border-danger-600 hover:bg-danger-600 hover:text-white",
+                                    "disabled:cursor-not-allowed disabled:opacity-50",
+                                  )}
+                                >
+                                  <X className="size-3" strokeWidth={2.5} />
+                                </button>
+                              </div>
                               <span className="line-clamp-2 text-center text-2xs leading-4 text-fg">
                                 {value.label}
                               </span>
@@ -736,9 +824,24 @@ export function ProductDetailPage() {
                           {dimension.values.map((value) => (
                             <span
                               key={value.label}
-                              className="inline-flex min-w-[40px] items-center justify-center rounded-sm border border-border bg-surface px-2 py-1 text-xs text-fg"
+                              className="inline-flex items-center gap-1 rounded-sm border border-border bg-surface pl-2 pr-1 py-1 text-xs text-fg"
                             >
                               {value.label}
+                              {/* 尺码等无图维度也能删（2026-12-05，同颜色） */}
+                              <button
+                                type="button"
+                                onClick={() => removeSkuValue(dimension.name, value.label)}
+                                disabled={patchImages.isPending}
+                                aria-label={`删除规格值 ${value.label}`}
+                                title={`删除「${value.label}」`}
+                                className={cn(
+                                  "grid size-4 place-items-center rounded-full text-fg-muted",
+                                  "transition-colors hover:bg-danger-600 hover:text-white",
+                                  "disabled:cursor-not-allowed disabled:opacity-50",
+                                )}
+                              >
+                                <X className="size-2.5" strokeWidth={2.5} />
+                              </button>
                             </span>
                           ))}
                         </div>
