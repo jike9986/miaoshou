@@ -1590,7 +1590,19 @@ export function AutomationPage() {
         // 图片任务「已提交未回执」共用同一条恢复路径。
         const timedOut = isApiError(error)
           && (error.code === "TIMEOUT" || error.code === "ABORTED");
-        const uncertain = processResponseReceived || timedOut;
+        // ## 只有「没拿到处理响应」才算结果未知（2026-12-16）
+        //
+        // 原来写 `processResponseReceived || timedOut`：只要 /process 返回过
+        // （商品已经存好、草稿核验过），后面任何一步报错都记 needs_review。
+        // 现场 12-16 的 4 件（3611899492 / 3611899451 / 3611899382 / 3611899359）
+        // 就是 `finish_process` 回 409 CONFLICT（「商品没有与当前版本匹配的
+        // 妙手草稿读回核验」，根因是已入仓商品 automation_result=False 查不到）
+        // → 界面挂「待核对」。
+        //
+        // 负责人反复说过：「不要出现待核对，我是做全自动的」「要不就成功
+        // 要不就失败」。后端已经明确回了错（409 / 403 / 500 …）就是确定失败；
+        // 只有超时、被取消（拿不到结果）才需要按后端事实校正。
+        const uncertain = timedOut;
         if (uncertain) {
           setRun((prev) => ({ ...prev, needsReview: (prev.needsReview ?? 0) + 1 }));
         } else {
@@ -1599,7 +1611,9 @@ export function AutomationPage() {
         }
         const reason = timedOut
           ? "处理超时，后台仍在继续；刷新后按实际结果校正"
-          : apiErrorMessage(error);
+          : (processResponseReceived
+            ? `${apiErrorMessage(error)}（商品已保存，仅处理记录记为失败）`
+            : apiErrorMessage(error));
         const runId = persistentRunId.current;
         const itemId = persistentItems.current.get(target.key);
         if (runId && itemId) {

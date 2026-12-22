@@ -148,6 +148,16 @@ SEED_WORDS = (
     "kilang", "harga kilang", "keluaran kilang", "terus dari kilang",
     "borong", "stok borong", "jualan borong", "jualan terus",
     "dijual secara borong",
+    # --- 平台名 / 站外平台（2026-12-16）---
+    #
+    # 妙手发布校验直接拒：「产品含有违禁词(taobao,Taobao)」。
+    # 现场 2 件（pid 930 detail 3574254857 / pid 1074 detail 3606986357）：
+    # 源标题是中文「…淘宝爆款」/「…爆款淘宝」，词库里只有「淘宝同款」没有「淘宝」，
+    # 标题清洗在翻译**之前**跑 → 中文没删掉 → 翻译成
+    # "produk popular di Taobao." → 发布时被妙手判违禁词。
+    #
+    # 中英两种写法都列：中文是处理前的原文，英文是翻译后的残留。
+    "淘宝", "淘宝网", "天猫", "taobao", "tmall",
 )
 
 

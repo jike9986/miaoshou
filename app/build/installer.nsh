@@ -56,3 +56,26 @@
   nsExec::ExecToLog 'powershell.exe -WindowStyle Hidden -NonInteractive -ExecutionPolicy Bypass -File "$TEMP\_ah_rm.ps1"'
   Delete "$TEMP\_ah_rm.ps1"
 !macroend
+
+; ---------------------------------------------------------------------------
+; Finish page "Run" must pass --no-sandbox (2026-12-16)
+;
+; electron-builder's default StartApp launches $launchLink:
+;   - createStartMenuShortcut=false -> $newStartMenuLink does not exist
+;   - so $launchLink falls back to $INSTDIR\AohuangShangpin.exe
+;   - ExecShellAsUser passes only --updated, WITHOUT --no-sandbox
+;
+; On this machine the Electron sandbox aborts during native init (see the
+; header of build/launch.bat), so "run after install" = instant crash. The
+; user sees nothing and has to start the app manually from the shortcut.
+;
+; Override the finish page run function so the arguments match the shortcut.
+; ---------------------------------------------------------------------------
+!macro customFinishPage
+  Function StartApp
+    ${StdUtils.ExecShellAsUser} $0 "$INSTDIR\AohuangShangpin.exe" "open" "--no-sandbox"
+  FunctionEnd
+  !define MUI_FINISHPAGE_RUN
+  !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+  !insertmacro MUI_PAGE_FINISH
+!macroend

@@ -214,6 +214,10 @@ export function payloadInstallPowerShellScript(options: {
     "Log 'payload-update done, restarting'",
     "Start-Process -FilePath $exe -ArgumentList '--no-sandbox'",
     "Log 'restarted'",
+    // 重启结果再记一行（2026-12-16）：原来只写 'restarted'，进程其实没起来也看不出来。
+    "Start-Sleep -Milliseconds 1500",
+    "$after = Get-Process -Name 'AohuangShangpin' -ErrorAction SilentlyContinue",
+    "Log ('restart-check running=' + [bool]$after)",
   ].join("; ");
 }
 
@@ -490,6 +494,11 @@ export function installPowerShellScript(options: InstallScriptOptions): string {
     // [Run] 段通常已经把软件拉起来了，先查再启动，避免开两个窗口
     `$running = Get-Process -Name ${psQuote(processName)}`,
     "if (-not $running) { for ($i = 0; $i -lt 5; $i++) { if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '--no-sandbox'; break }; Start-Sleep -Milliseconds 800 } }",
+    // 重启结果也记一行（2026-12-16）。原来只记「restart: <exe>」就没了 ——
+    // 负责人报「更新后不会自动启动，要手动启动一次」，日志里看不出到底起没起。
+    // 这里在启动尝试之后再查一次进程，起没起来一眼能看出来。
+    "$after = Get-Process -Name " + psQuote(processName),
+    "Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] restart-check running=' + [bool]$after)",
     // 清理：装完才删（见上面第 4 条）
     "Get-ChildItem -Path (Split-Path -LiteralPath $setup) -Include *.exe,*.part -File | Where-Object { $_.FullName -ne $setup } | Remove-Item -Force",
     "Remove-Item -LiteralPath $setup -Force",

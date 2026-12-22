@@ -3983,6 +3983,21 @@ def save_from_collect_box(db: Session, account: Account, client: MiaoshouClient,
         merged_title = str(payload.get("title") or "")
         if len(merged_title) > word_service.TITLE_MAX_LEN:
             payload["title"] = merged_title[:word_service.TITLE_MAX_LEN].rsplit(" ", 1)[0]                 if " " in merged_title[:word_service.TITLE_MAX_LEN][-30:]                 else merged_title[:word_service.TITLE_MAX_LEN]
+        # ## 译文再清一次违规词（2026-12-16）
+        #
+        # 上面那次 `clean_title` 跑在**中文原文**上。翻译会把中文词换成外语写法
+        # （「淘宝」→ "Taobao"），词库里只有中文写法时译文就漏掉了 ——
+        # 妙手发布校验按它自己的违禁词表判：「产品含有违禁词(taobao,Taobao)」，
+        # 整件发布失败。现场 pid 930 / 1074 的标题结尾就是
+        # "produk popular di Taobao."。
+        #
+        # 译后再按词库清一次（词库中/英/马来三语都收），删掉的词并进
+        # removed_words，入库报告的 removedWords 能看到。
+        _translated_title, _removed_after = word_service.clean_title(
+            str(payload.get("title") or ""), words)
+        if _removed_after:
+            payload["title"] = _translated_title
+            removed_words = list(removed_words or []) + list(_removed_after)
         # 颜色清洗在翻译前跑，清洗后的 props 引用的是中文版；翻译后必须更新
         # props 指向译后版本，否则 2958 行会把译文覆盖掉（2026-11-13 实测）。
         if props:

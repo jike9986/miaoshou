@@ -31,6 +31,7 @@ import {
   isCdnHeaders,
   NSIS_SILENT_FLAGS,
   installerArguments,
+  installPowerShellScript,
 } from "../src/updateDownload.ts";
 
 
@@ -423,4 +424,42 @@ test("增量包 URL 允许 .zip，但仍然只认白名单域名和 https", () =
   assert.equal(validateUpdateUrl("http://aohuang888.com/payload.zip"), null);
   // 扩展名仍然受限
   assert.equal(validateUpdateUrl("https://aohuang888.com/payload.rar"), null);
+});
+
+// --- 更新后自动重启（2026-12-16）-------------------------------------------
+//
+// 负责人：「软件更新后不会自动启动，要手动启动一次」。
+// 根因：NSIS 完成页的「运行」用 $launchLink 启动，而 createStartMenuShortcut=false
+// 时 $launchLink 落回 $INSTDIR\AohuangShangpin.exe，且只传 --updated，不带
+// --no-sandbox —— 这台机器 Electron 沙箱在原生初始化阶段就崩。
+// 修法：installer.nsh 覆盖 FinishPage 的启动函数，参数与快捷方式一致。
+
+test("整包装脚本会记录重启结果（起没起来能看出来）", () => {
+  const script = installPowerShellScript({
+    installerPath: "C:/updates/Setup.exe",
+    restartPath: "D:/app/AohuangShangpin.exe",
+    logPath: "C:/updates/install.log",
+    appDir: "D:/app",
+  });
+  assert.match(script, /restart-check running=/);
+  // 重启必须带 --no-sandbox（这台机器不带起不来）
+  assert.match(script, /Start-Process -FilePath \$exe -ArgumentList '--no-sandbox'/);
+});
+
+test("增量包脚本也会记录重启结果", () => {
+  const script = payloadInstallPowerShellScript({
+    zipPath: "C:/updates/payload.zip",
+    resourcesDir: "D:/app/resources",
+    restartPath: "D:/app/AohuangShangpin.exe",
+    logPath: "C:/updates/install.log",
+  });
+  assert.match(script, /restart-check running=/);
+});
+
+test("NSIS 完成页的「运行」必须带 --no-sandbox", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const nsh = await readFile(new URL("../build/installer.nsh", import.meta.url), "utf-8");
+  assert.match(nsh, /!macro customFinishPage/);
+  assert.match(nsh, /MUI_FINISHPAGE_RUN_FUNCTION/);
+  assert.match(nsh, /ExecShellAsUser[^\n]*--no-sandbox/);
 });

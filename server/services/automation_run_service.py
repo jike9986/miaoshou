@@ -881,10 +881,21 @@ def finish_process(db: Session, run: AutomationRun, item_id: Any, *, status: str
         from core.locks import hold_for_session
 
         hold_for_session(db, [f"automation-image-result:{product_pk}"])
+        # ## 已入仓商品也要认（2026-12-16）
+        #
+        # 原来这里写死了 `Product.automation_result.is_(True)`。商品一旦被
+        # 「加入成品仓库」（automation_result=False），重试这一件时
+        # `save_from_collect_box` 不会把它改回 True（见 warehouse_service
+        # 里 `if automation_result and (existing is None or existing.automation_result)`），
+        # 于是这里查不到商品 → 抛 409「商品没有与当前版本匹配的妙手草稿读回核验」
+        # → 前端把「已收到处理响应后的报错」记成 needs_review → 界面出现「待核对」。
+        # 现场 12-16 的 4 件（3611899492 / 3611899451 / 3611899382 / 3611899359）就是这样。
+        #
+        # 身份由 account_id + detail_id + shop_id 锁定；automation_result 只是
+        # 「这件商品在哪个仓库区」的标记，不能拿来当「是不是这件商品」的判据。
         product = db.query(Product).populate_existing().filter(
             Product.id == product_pk,
             Product.account_id == run.account_id,
-            Product.automation_result.is_(True),
             Product.detail_id == row.detail_id,
             Product.shop_id == row.source_shop_id,
         ).one_or_none()
@@ -1029,10 +1040,12 @@ def start_publish(db: Session, run: AutomationRun, item_id: Any, *,
             or server_verification.get("productId") != str(row.product_id)):
         raise errors.AppError(
             "CONFLICT", "商品草稿未通过保存与读回核验，不能发布", status=409)
+    # 同 finish_process：已加入成品仓库（automation_result=False）的商品同样要认，
+    # 否则「处理完 → 入仓 → 再发布」这条链路会 409。身份由 product_id + account_id
+    # 锁定，automation_result 只是仓库区标记。
     product = db.query(Product).filter(
         Product.id == row.product_id,
         Product.account_id == run.account_id,
-        Product.automation_result.is_(True),
     ).one_or_none()
     if product is not None:
         _require_images_complete(product)
@@ -1140,10 +1153,10 @@ def resume_publish_after_images(db: Session, run: AutomationRun,
 
     process_result = row.process_result if isinstance(row.process_result, dict) else {}
     server_verification = process_result.get("_serverVerification")
+    # 同 finish_process / start_publish：已加入成品仓库的商品也要认。
     product = db.query(Product).filter(
         Product.id == row.product_id,
         Product.account_id == run.account_id,
-        Product.automation_result.is_(True),
     ).one_or_none()
     if product is not None:
         _require_images_complete(product)
