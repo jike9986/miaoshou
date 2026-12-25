@@ -2,14 +2,14 @@
 // 未连接：全屏引导（AppID / AppSecret，错误就地显示）。
 // 已连接：顶部账号名 + 店铺下拉（AccountSwitcher，挂在标题栏右侧）。
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, KeyRound, Link2, Pencil, Trash2 } from "lucide-react";
 import { motion, useReducedMotion } from "framer-motion";
 import { fadeUp, ease } from "@/lib/motion";
 import { cn } from "@/lib/utils";
-import { ApiError, apiErrorMessage } from "@/lib/api";
+import { ApiError, api, apiErrorMessage } from "@/lib/api";
 import { useAuthStatus, useConnectAccount, useSelectAccount, useOperators, useShops, useSoftwareLogin, useEmailCodeLogin, useRequestEmailCodeLogin, useSoftwareRegister, useRequestRegistrationCode, useCompletePasswordSetup, useInitializeSoftwareCredentials, useRequestPasswordReset, useConfirmPasswordReset, useWorkflowDefaults, useRenameAccount, useDeleteAccount } from "@/lib/queries";
 import { lastLoginIdentifier, rememberLoginIdentifier, setOperator, useOperatorIdentity } from "@/lib/operator";
 import { useSessionStore } from "@/features/stores";
@@ -21,11 +21,13 @@ import {
 } from "@/features/auth/authFormHelpers.mjs";
 import { useEmailCodeCooldown } from "@/features/auth/useEmailCodeCooldown";
 import {
+  Badge,
   Button,
   Card,
   CardTitle,
   Checkbox,
   ConfirmDialog,
+  Dialog,
   DropdownSelect,
   ErrorState,
   Field,
@@ -233,30 +235,61 @@ export function UnlockPage() {
      只能断开重连，而删号是不可逆操作，更不该只活在接口里。 */
   const renameAccount = useRenameAccount();
   const deleteAccount = useDeleteAccount();
-  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
-  const [accountDraft, setAccountDraft] = useState("");
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
 
-  const beginRename = (account: { id: string; name: string }): void => {
-    setEditingAccountId(account.id);
-    setAccountDraft(account.name);
+  /* 妙手 MCP（2026-12-24）：绑在连接妙手这里 —— 账号凭据里一个 MCP 密钥输入框，
+     已保存账号的铅笔（编辑）弹窗里也能改名字和 MCP 密钥。 */
+  const [mcpKey, setMcpKey] = useState("");
+  const [mcpBoundIds, setMcpBoundIds] = useState<string[]>([]);
+
+  const loadMcp = useCallback(async (): Promise<void> => {
+    try {
+      const list = await api.get<{ accounts: { accountId: string }[] }>("/mcp/accounts");
+      setMcpBoundIds((list.accounts ?? []).map((item) => item.accountId));
+    } catch {
+      /* 列不出来不影响别的 */
+    }
+  }, []);
+
+  useEffect(() => { void loadMcp(); }, [loadMcp]);
+
+  // 编辑（铅笔）：弹窗里改名字 + 贴 MCP 密钥
+  const [editTarget, setEditTarget] = useState<{ id: string; name: string } | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editMcpKey, setEditMcpKey] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const editNameField = useId();
+
+  const openEdit = (account: { id: string; name: string }): void => {
+    setEditTarget(account);
+    setEditName(account.name);
+    setEditMcpKey("");
   };
-  const cancelRename = (): void => {
-    setEditingAccountId(null);
-    setAccountDraft("");
-  };
-  const submitRename = (accountId: string): void => {
-    const name = accountDraft.trim();
+
+  const submitEdit = async (): Promise<void> => {
+    if (!editTarget) return;
+    const name = editName.trim();
     if (!name) return;
-    renameAccount.mutate({ accountId, name }, {
-      onSuccess: () => {
-        toast.success(`已改名为「${name}」`);
-        cancelRename();
-      },
-      onError: (error) =>
-        toast.error("改名失败", { description: apiErrorMessage(error) }),
-    });
+    setSavingEdit(true);
+    try {
+      if (name !== editTarget.name) {
+        await renameAccount.mutateAsync({ accountId: editTarget.id, name });
+      }
+      if (editMcpKey.trim()) {
+        const data = await api.post<{ hint: string; toolCount: number }>(
+          "/mcp/key", { accountId: editTarget.id, key: editMcpKey.trim() }, { timeoutMs: 60_000 });
+        toast.success("MCP 密钥已保存", { description: `连接成功，共 ${data.toolCount} 个工具` });
+        await loadMcp();
+      }
+      toast.success("已保存");
+      setEditTarget(null);
+    } catch (caught) {
+      toast.error("保存失败", { description: apiErrorMessage(caught) });
+    } finally {
+      setSavingEdit(false);
+    }
   };
+
   const redirectTo = useMemo(() => {
     const state = location.state as { from?: string } | null;
     const fallback = role === "member" ? "/warehouse" : "/automation";
@@ -296,8 +329,19 @@ export function UnlockPage() {
         autoScan: true,
       },
       {
-        onSuccess: (result) => {
+        onSuccess: async (result) => {
           setAppSecret("");
+          if (mcpKey.trim() && result.accountId) {
+            try {
+              const saved = await api.post<{ hint: string; toolCount: number }>(
+                "/mcp/key", { accountId: result.accountId, key: mcpKey.trim() }, { timeoutMs: 60_000 });
+              setMcpKey("");
+              toast.success("MCP 密钥已保存", { description: `连接成功，共 ${saved.toolCount} 个工具` });
+              await loadMcp();
+            } catch (caught) {
+              toast.error("MCP 密钥校验失败", { description: apiErrorMessage(caught) });
+            }
+          }
           toast.success(`已连接「${result.connectionName ?? trimmedId.slice(-4)}」`, {
             description: `共 ${result.shopsCount} 个店铺，凭据有效`,
           });
@@ -385,6 +429,7 @@ export function UnlockPage() {
           className="w-full"
         >
           <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+            <div className="flex flex-col gap-4">
             <Card padding="normal">
               <CardTitle>账号凭据</CardTitle>
 
@@ -438,6 +483,15 @@ export function UnlockPage() {
                   />
                 </Field>
 
+                <Field label="MCP 密钥">
+                  <Input
+                    value={mcpKey}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(event) => setMcpKey(event.currentTarget.value)}
+                  />
+                </Field>
+
                 <Field
                   label="备注"
                 >
@@ -465,6 +519,8 @@ export function UnlockPage() {
               </div>
             </Card>
 
+            </div>
+
             <div className="flex flex-col gap-4">
               {accounts.length > 0 && (
                 <Card padding="normal">
@@ -474,34 +530,6 @@ export function UnlockPage() {
                   <ul className="mt-3 flex max-h-[420px] flex-col gap-1.5 overflow-y-auto pr-1">
                     {accounts.map((account) => (
                       <li key={account.id}>
-                        {editingAccountId === account.id ? (
-                          /* 改名：就地变成输入框，Enter 保存、Esc 取消。
-                             不要弹窗 —— 这一列本来就在滚，弹窗会把它挡住。 */
-                          <div className="flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 py-1.5">
-                            <Input
-                              autoFocus
-                              value={accountDraft}
-                              maxLength={64}
-                              aria-label={`重命名 ${account.name}`}
-                              onChange={(event) => setAccountDraft(event.currentTarget.value)}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") submitRename(account.id);
-                                if (event.key === "Escape") cancelRename();
-                              }}
-                            />
-                            <Button
-                              size="sm"
-                              onClick={() => submitRename(account.id)}
-                              loading={renameAccount.isPending}
-                              disabled={!accountDraft.trim()}
-                            >
-                              保存
-                            </Button>
-                            <Button size="sm" variant="ghost" onClick={cancelRename}>
-                              取消
-                            </Button>
-                          </div>
-                        ) : (
                           <div
                             className={cn(
                               "flex w-full items-center gap-1 rounded-md border border-border px-2.5 py-2",
@@ -518,6 +546,9 @@ export function UnlockPage() {
                                 {account.name}
                               </span>
                             </button>
+                            {mcpBoundIds.includes(account.id) ? (
+                              <Badge variant="info" size="sm">MCP</Badge>
+                            ) : null}
                             <StatusBadge
                               meta={
                                 account.status === "active"
@@ -532,10 +563,10 @@ export function UnlockPage() {
                             <IconButton
                               size="sm"
                               variant="ghost"
-                              label={`重命名 ${account.name}`}
-                              title="重命名"
+                              label={`编辑 ${account.name}`}
+                              title="编辑"
                               icon={<Pencil className="size-3.5" strokeWidth={1.75} />}
-                              onClick={() => beginRename(account)}
+                              onClick={() => openEdit(account)}
                             />
                             <IconButton
                               size="sm"
@@ -546,7 +577,6 @@ export function UnlockPage() {
                               onClick={() => setPendingDelete({ id: account.id, name: account.name })}
                             />
                           </div>
-                        )}
                       </li>
                     ))}
                   </ul>
@@ -587,6 +617,47 @@ export function UnlockPage() {
             要恢复必须由该妙手账号的主人重新生成 AppKey，并再来这里连接一次。
           </p>
         </ConfirmDialog>
+
+        <Dialog
+          open={editTarget !== null}
+          onOpenChange={(next) => { if (!next) setEditTarget(null); }}
+          title={`编辑账号${editTarget ? `：${editTarget.name}` : ""}`}
+          size="sm"
+          closeOnOverlay={false}
+          footer={(
+            <>
+              <Button variant="secondary" onClick={() => setEditTarget(null)}>取消</Button>
+              <Button
+                variant="primary"
+                loading={savingEdit}
+                loadingText="保存中"
+                disabled={!editName.trim()}
+                onClick={() => void submitEdit()}
+              >
+                保存
+              </Button>
+            </>
+          )}
+        >
+          <div className="space-y-3">
+            <Field label="账号名称" htmlFor={editNameField}>
+              <Input
+                id={editNameField}
+                value={editName}
+                maxLength={64}
+                onChange={(event) => setEditName(event.currentTarget.value)}
+              />
+            </Field>
+            <Field label="MCP 密钥">
+              <Input
+                value={editMcpKey}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => setEditMcpKey(event.currentTarget.value)}
+              />
+            </Field>
+          </div>
+        </Dialog>
       </PageContent>
     </>
   );

@@ -193,16 +193,16 @@
   }
   ::-webkit-scrollbar-thumb {
     background-color: rgb(var(--border-strong));
-    /* 左右各留 3px 透明边 → 可见/可点区域 8px，比 6px 明显好抓 */
-    border: 3px solid transparent;
+    /* 2026-12-25：看着细、点着粗。滑块本体仍占满 14px（整条都能点、能拖），
+       透明边留 5px → 视觉只露 4px；hover 时缩到 4px 边 → 露 6px。 */
+    border: 5px solid transparent;
     background-clip: content-box;
     border-radius: 9999px;
-    /* 太短的滑块（长列表里一屏几百条时会出现）几乎没法按住拖，
-       给一个最小高度，保证至少能点中并拖动 */
     min-height: 40px;
   }
   ::-webkit-scrollbar-thumb:hover {
     background-color: rgb(var(--text-disabled));
+    border-width: 4px;
     background-clip: content-box;
   }
   ::-webkit-scrollbar-corner {

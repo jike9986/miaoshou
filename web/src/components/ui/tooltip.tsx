@@ -91,14 +91,17 @@ export function Tooltip({
 
   useEffect(() => clearTimer, []);
 
-  const translate =
+  // 位移必须走 framer-motion 的 x/y，不能写 style.transform ——
+  // motion.div 的 animate={{ scale }} 会自己接管 transform，把 style 里的
+  // translate(-50%,-100%) 覆盖掉，气泡就跑到按钮右下角去了（2026-12-23 实测）。
+  const offset =
     side === "top"
-      ? "-50%, -100%"
+      ? { x: "-50%", y: "-100%" }
       : side === "bottom"
-        ? "-50%, 0"
+        ? { x: "-50%", y: "0%" }
         : side === "left"
-          ? "-100%, -50%"
-          : "0, -50%";
+          ? { x: "-100%", y: "-50%" }
+          : { x: "0%", y: "-50%" };
 
   return (
     <>
@@ -123,14 +126,13 @@ export function Tooltip({
               <motion.div
                 id={tooltipId}
                 role="tooltip"
-                initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
-                animate={reduced ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, transition: { duration: 0.1, ease: ease.in } }}
+                initial={reduced ? { opacity: 0, ...offset } : { opacity: 0, scale: 0.97, ...offset }}
+                animate={reduced ? { opacity: 1, ...offset } : { opacity: 1, scale: 1, ...offset }}
+                exit={{ opacity: 0, transition: { duration: 0.1, ease: ease.in }, ...offset }}
                 transition={{ duration: 0.12, ease: ease.out }}
                 style={{
                   top: coords.top,
                   left: coords.left,
-                  transform: `translate(${translate})`,
                   maxWidth: MAX_WIDTH,
                 }}
                 className={cn(

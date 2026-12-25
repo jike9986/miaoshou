@@ -9,6 +9,7 @@ import {
   CalendarClock,
   KeyRound,
   PackageSearch,
+  ShoppingCart,
   Zap,
 } from "lucide-react";
 import { AppShell, BrandMark } from "@/components/layout/AppShell";
@@ -23,6 +24,7 @@ import { WarehousePage } from "@/features/warehouse/WarehousePage";
 import { ProductDetailPage } from "@/features/warehouse/ProductDetailPage";
 import { AutomationPage } from "@/features/automation/AutomationPage";
 import { SchedulesPage } from "@/features/schedules/SchedulesPage";
+import { PurchasePage } from "@/features/purchase/PurchasePage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 import { useAuthStatus, useVersion } from "@/lib/queries";
 import { useOperatorSession } from "@/features/auth/guard";
@@ -45,6 +47,7 @@ const NAV_ALL: SidebarNavGroup[] = [
     title: "功能",
     items: [
       { to: "/automation", label: "自动化上品", icon: Zap },
+      { to: "/purchase", label: "采购", icon: ShoppingCart },
       { to: "/warehouse", label: "成品仓库", icon: PackageSearch },
       { to: "/schedules", label: "定时发布", icon: CalendarClock },
       { to: "/unlock", label: "连接妙手", icon: KeyRound },
@@ -58,6 +61,7 @@ const NAV_MEMBER: SidebarNavGroup[] = [
     title: "功能",
     items: [
       { to: "/automation", label: "自动化上品", icon: Zap },
+      { to: "/purchase", label: "采购", icon: ShoppingCart },
       { to: "/warehouse", label: "成品仓库", icon: PackageSearch },
       { to: "/schedules", label: "定时发布", icon: CalendarClock },
       { to: "/unlock", label: "连接妙手", icon: KeyRound },
@@ -269,6 +273,7 @@ export default function App() {
                 <Route path="warehouse" element={<WarehousePage />} />
                 <Route path="warehouse/:ident" element={<ProductDetailPage />} />
                 <Route path="schedules" element={<SchedulesPage />} />
+                <Route path="purchase" element={<PurchasePage />} />
                 <Route path="settings" element={<SettingsPage />} />
                 <Route path="collect" element={<Navigate to="/automation" replace />} />
                 <Route path="collect-box" element={<Navigate to="/automation" replace />} />

@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # 之前误写成 openapi.91miaoshou.com 导致 TLS 握手失败（SSL connect error），
     # 表现就是「以前能连采集箱，现在连不上」。
     miaoshou_base: str = "https://openapi-erp.91miaoshou.com"
+    # 妙手 MCP 端点（2026-12 开放）。和上面的 OpenAPI 是**两条独立通道**：
+    # 认证是 X-Mcp-Key（绑定妙手子账号），不是 app_key/app_secret 签名。
+    # 见 services/mcp_service.py。
+    mcp_url: str = "https://j.erp.91miaoshou.com/mcp"
     # 图片翻译代理（空则用官方端点直连）
     image_proxy: str = ""
     image_endpoint: str = "https://image.codesonline.dev/v1/images/edits"

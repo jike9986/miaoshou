@@ -13,6 +13,7 @@ import {
   PanelLeft,
   Play,
   Settings,
+  ShoppingCart,
   ShieldBan,
   LogOut,
   Zap,
@@ -87,6 +88,7 @@ export const DEFAULT_NAV: SidebarNavGroup[] = [
     title: "功能",
     items: [
       { to: "/automation", label: "自动化上品", icon: Zap },
+      { to: "/purchase", label: "采购", icon: ShoppingCart },
       { to: "/warehouse", label: "成品仓库", icon: PackageSearch },
       { to: "/schedules", label: "定时发布", icon: CalendarClock },
       { to: "/words", label: "违规词库", icon: ShieldBan },

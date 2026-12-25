@@ -69,6 +69,17 @@ FILES = [
     # 表现是「本地改了没用、线上照样漏词」。清单守卫这次抓出来了。
     ("services/word_service.py",            "services/word_service.py"),
     ("api/sync.py",                         "api/sync.py"),
+    # 妙手 MCP 通道（2026-12-23）：配密钥 / 看工具 / 调工具。
+    # 新文件不在清单里 = 线上 import 不到 = /api/v1/mcp/* 直接 404。
+    ("services/mcp_service.py",             "services/mcp_service.py"),
+    ("api/mcp.py",                          "api/mcp.py"),
+    # 采购页（2026-12-23）：采购单列表走 MCP。api/__init__.py 里挂了新路由，
+    # 不传它线上就没有 /api/v1/purchase/* 这条路由（404）。
+    ("api/purchase.py",                     "api/purchase.py"),
+    # 统计日期标签（2026-12-25）：统计过的包裹打当天标签，避免跨天重复统计。
+    ("services/purchase_stat_service.py",   "services/purchase_stat_service.py"),
+    ("api/__init__.py",                     "api/__init__.py"),
+
     # 账号解绑端点（2026-12-01）：学员删自己绑定的妙手账号。
     # 原来只有 AdminDep 的 DELETE，学员 403；新加的 /binding 端点在 auth.py。
     ("api/auth.py",                         "api/auth.py"),

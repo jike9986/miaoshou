@@ -231,7 +231,16 @@ def _is_upstream_transient(exc: BaseException) -> bool:
         text = str(getattr(exc, "message", "") or exc).casefold()
         return any(word in text for word in
                    ("超时", "timeout", "timed out", "502", "503", "504",
-                    "unreachable", "连不上", "响应超时"))
+                    "unreachable", "连不上", "响应超时",
+                    # 2026-12-24：妙手开放平台在认领请求中途把连接断了，
+                    # httpx 抛 RemoteProtocolError，消息是
+                    # 「请求妙手接口失败：RemoteProtocolError」。
+                    # 原来这里不认它 → 不重试 → 整块记「结果未知」→ 整批停下
+                    # （负责人截图：郝君君 GHJ&shop 400/784，成功 399 失败 1）。
+                    # claim_to_shop 是幂等的（已绑定的载体再调一次返回 data=null），
+                    # 退避重试同一块是安全的。
+                    "remoteprotocol", "readerror", "connecterror", "connection",
+                    "断开", "连接被重置", "协议错误"))
     return False
 
 COPY_BATCH_SIZE = 100
