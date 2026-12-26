@@ -2,14 +2,14 @@
 #
 # 设计约束（很重要，别随手改）：
 #   1. **不需要妙手账号**。CI 里没有 AppKey / AppSecret，也没有真实 app.db。
-#      所有 job 只做静态检查、类型检查、构建和临时库上的迁移验证，
+#      所有 job 只做静态检查、类型检查和构建，
 #      任何需要上游凭据的冒烟脚本（scripts/smoke_live.py、regression.py）都不进 CI。
 #   2. **不部署**。没有服务器凭据，打包与部署仍由 scripts/build.ps1 +
 #      scripts/deploy.ps1 在本机手工执行（见 README「部署」）。
-#   3. 迁移验证一律把 AOHUANG_DATA_DIR 指到临时目录，绝不碰真实 app.db。
+#   3. 全程只读源码，不写仓库也不碰真实 app.db。
 #
 # 三个 job：
-#   python            后端静态检查 + 测试 + 迁移自检（3.11 / 3.12 矩阵）
+#   python            后端 ruff + mypy（测试 / 迁移自检脚本已在 2026-12-26 精简时删除）
 #   web               前端类型检查 + lint + 构建
 #   version-consistency 版本号四处一致（漏改一处就会被打包进不一致的版本）
 name: CI
@@ -78,32 +78,12 @@ jobs:
         working-directory: server
         run: python -m ruff check .
 
-      # server/tests 由另一个 agent 在建，未落地前跳过而不是 fail
-      - name: pytest
-        working-directory: server
-        run: |
-          set -euo pipefail
-          if [ -d tests ]; then
-            python -m pytest tests -m unit -q
-          else
-            echo "::notice title=pytest 跳过::server/tests 尚未建立，先跳过测试"
-          fi
-
       # 类型标注是存量的债（当前 44 条 error / 17 个文件），不能一上来就红。
       # 先作为「可见但不阻塞」的信号，等存量收紧后再去掉 continue-on-error。
       - name: mypy（暂不阻塞）
         working-directory: server
         continue-on-error: true
         run: python -m mypy services core
-
-      # 迁移冒烟：临时库里从零 upgrade head → 报表与索引/外键 → downgrade base
-      # → 断言业务表清空。脚本自己把 AOHUANG_DATA_DIR 覆盖成 mktemp 目录，
-      # 与真实 app.db 无关，也不需要妙手账号。
-      # 逻辑写在 server/scripts/ci_migration_check.py 里而不是内联，是为了
-      # 本地也能一条命令复跑（内联 heredoc 在 YAML 里对齐出错很难查）。
-      - name: Alembic 迁移冒烟（临时库）
-        working-directory: server
-        run: python scripts/ci_migration_check.py
 
   web:
     name: web

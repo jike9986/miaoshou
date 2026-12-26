@@ -36,8 +36,6 @@ tk-desktop/
 │  ├─ core/        配置、常量、错误、加解密
 │  ├─ db/          engine / session / init_db
 │  ├─ migrations/  Alembic 迁移（见 docs/migrations.md）
-│  ├─ scripts/     db.py 等后端小工具
-│  └─ tests/       pytest
 ├─ docs/           架构、接口、迁移、截图
 ├─ scripts/        build.ps1 / deploy.ps1 / 版本校验 / 冒烟
 └─ package.json    workspace 根（版本号的唯一来源之一）
@@ -52,7 +50,7 @@ tk-desktop/
 
 ```bash
 pnpm install                                  # 一次装全部 workspace
-pip install -r server/requirements-dev.txt    # 后端依赖（含 ruff/pytest/mypy）
+pip install -r server/requirements-dev.txt    # 后端依赖（含 ruff/mypy）
 ```
 
 启动：
@@ -87,10 +85,9 @@ cd server && python -m uvicorn main:app --reload --port 8812
 | 格式化 | `pnpm format`（⚠️ 会全量重排 src，见「代码约定」） |
 | 只检查格式 | `pnpm format:check` |
 | 后端静态检查 | `cd server && python -m ruff check .` |
-| 后端测试 | `cd server && python -m pytest tests -q` |
 | 后端类型检查 | `cd server && python -m mypy services core` |
 | 版本号一致性 | `python scripts/check_version.py` |
-| 数据库迁移 | `cd server && python scripts/db.py upgrade` |
+| 数据库迁移 | `cd server && python -m alembic upgrade head` |
 
 ## 打包与部署
 

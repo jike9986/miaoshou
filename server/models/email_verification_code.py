@@ -1,16 +1,10 @@
-"""Short-lived, single-use email verification codes."""
 from __future__ import annotations
-
 from sqlalchemy import Float, Index, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column
-
 from core.utils import now_ts
 from db.session import Base
-
-
 class EmailVerificationCode(Base):
     __tablename__ = "email_verification_codes"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     purpose: Mapped[str] = mapped_column(String(32), nullable=False)
     email: Mapped[str] = mapped_column(String(254), nullable=False)

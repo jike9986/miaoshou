@@ -1,16 +1,10 @@
-"""scope product identity to its Miaoshou account"""
-
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261103_1007"
 down_revision: str | None = "20261103_1006"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     connection = op.get_bind()
     inspector = sa.inspect(connection)
@@ -25,13 +19,9 @@ def upgrade() -> None:
         and item.get("column_names") == ["warehouse_key"]
         and item.get("name") not in constraint_names
     ]
-    # Remove explicit standalone unique indexes before rebuilding an inline
-    # SQLite constraint. Indexes attached to named PostgreSQL constraints are
-    # excluded above and are removed together with their owning constraint.
     for index in indexes:
         if index.get("name"):
             op.drop_index(index["name"], table_name="products")
-
     if connection.dialect.name == "sqlite":
         unnamed = [item for item in constraints if not item.get("name")]
         named = [item for item in constraints if item.get("name")]
@@ -54,8 +44,6 @@ def upgrade() -> None:
                     "Could not identify the global products.warehouse_key unique constraint"
                 )
             op.drop_constraint(constraint["name"], "products", type_="unique")
-
-
 def downgrade() -> None:
     connection = op.get_bind()
     duplicate = connection.execute(
@@ -69,7 +57,6 @@ def downgrade() -> None:
             "Cannot restore global warehouse_key uniqueness while multiple accounts "
             "share a product key; resolve the duplicate rows before downgrading."
         )
-
     if connection.dialect.name == "sqlite":
         with op.batch_alter_table(
             "products",
@@ -79,7 +66,6 @@ def downgrade() -> None:
                 "uq_products_warehouse_key", ["warehouse_key"]
             )
         return
-
     op.create_unique_constraint(
         "uq_products_warehouse_key", "products", ["warehouse_key"]
     )

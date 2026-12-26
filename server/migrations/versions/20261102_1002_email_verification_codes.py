@@ -1,15 +1,10 @@
-"""add email OTP challenges and normalized mailbox uniqueness"""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261102_1002"
 down_revision: str | None = "20261102_1001"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     _assert_no_duplicate_emails()
     op.create_table(
@@ -42,16 +37,12 @@ def upgrade() -> None:
         sqlite_where=sa.text("email IS NOT NULL AND trim(email) <> ''"),
         postgresql_where=sa.text("email IS NOT NULL AND trim(email) <> ''"),
     )
-
-
 def downgrade() -> None:
     op.execute("DROP INDEX IF EXISTS uq_operators_email_normalized")
     op.drop_index("uq_email_codes_active", table_name="email_verification_codes")
     op.drop_index("ix_email_codes_expires_at", table_name="email_verification_codes")
     op.drop_index("ix_email_codes_lookup", table_name="email_verification_codes")
     op.drop_table("email_verification_codes")
-
-
 def _assert_no_duplicate_emails() -> None:
     connection = op.get_bind()
     duplicate_emails = connection.execute(sa.text(

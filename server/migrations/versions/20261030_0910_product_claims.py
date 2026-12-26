@@ -1,15 +1,10 @@
-"""add per-operator claims for shared warehouse products"""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261030_0910"
 down_revision: str | None = "20261029_2100"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     op.create_table(
         "product_claims",
@@ -25,9 +20,6 @@ def upgrade() -> None:
     )
     op.create_index("ix_product_claim_owner_status", "product_claims",
                     ["owner_operator_id", "status"])
-    # Legacy Product.claimed data has no reliable owner; preserve it without assignment.
-
-
 def downgrade() -> None:
     op.drop_index("ix_product_claim_owner_status", table_name="product_claims")
     op.drop_table("product_claims")

@@ -1,15 +1,10 @@
-"""allow a student to bind and switch between multiple Miaoshou accounts"""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261103_1009"
 down_revision: str | None = "20261103_1008"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     connection = op.get_bind()
     if connection.dialect.name == "sqlite":
@@ -18,9 +13,6 @@ def upgrade() -> None:
     else:
         op.drop_constraint("uq_account_binding_operator", "account_bindings",
                            type_="unique")
-
-    # 1001 intentionally backfilled only one account per student. Materialize
-    # every remaining legacy owner relation before the app stops using fallback.
     op.execute(sa.text(
         "INSERT INTO account_bindings "
         "(account_id, operator_id, bound_by_operator_id, bound_at) "
@@ -29,8 +21,6 @@ def upgrade() -> None:
         "WHERE a.owner_operator_id IS NOT NULL "
         "ON CONFLICT (account_id, operator_id) DO NOTHING"
     ))
-
-
 def downgrade() -> None:
     connection = op.get_bind()
     duplicate_operator = connection.execute(sa.text(

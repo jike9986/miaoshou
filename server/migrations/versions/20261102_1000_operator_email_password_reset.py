@@ -1,15 +1,10 @@
-"""add operator recovery email and one-time password reset tokens"""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261102_1000"
 down_revision: str | None = "20261030_0917"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     op.add_column("operators", sa.Column("email", sa.String(length=254), nullable=True))
     op.create_table(
@@ -33,8 +28,6 @@ def upgrade() -> None:
         "password_reset_tokens",
         ["token_hash", "used_at", "expires_at"],
     )
-
-
 def downgrade() -> None:
     op.drop_index("ix_password_reset_tokens_active", table_name="password_reset_tokens")
     op.drop_index("ix_password_reset_tokens_operator", table_name="password_reset_tokens")

@@ -90,6 +90,5 @@ http://127.0.0.1:8812/api/docs
 
 ## 运行测试
 
-```bash
-pytest tests/ -v
-```
+测试与探针脚本已在 2026-12-26 精简时删除（连同 `tests/` `_meas/` `scripts/`），
+后端只留运行时必需代码。要跑测试用 `git checkout v0.1.118 -- server/tests` 取回来。

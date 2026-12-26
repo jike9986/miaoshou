@@ -1,41 +1,21 @@
-"""翻译覆盖检查（老版 product_workflow.translation_coverage 的移植）。
-
-为什么需要它：1688 的标题是中文，翻译接口返回的字段是「部分覆盖」的 ——
-某些嵌套的 SKU 属性值、副标题别名可能没被翻译。只看容器级结果会把
-「漏翻某个叶子字段」误判成翻译成功，最后上架一个中马混杂的商品。
-
-这里逐叶子比对：源字段含中文、译文仍含中文（或译文为空）→ missing。
-missing 非空时调用方应当阻止自动保存。
-"""
 from __future__ import annotations
-
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
-
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _URL = re.compile(r"^https?://", re.IGNORECASE)
-
-# 这些字段承载身份、价格、数量、ID、图片位置，必须原样保留，不参与翻译检查。
 PROTECTED_FIELDS = {
     "detailId", "shopId", "site", "editModel", "cid", "imgUrls", "skuMap",
     "weight", "packageLength", "packageWidth", "packageHeight", "sizeChart",
     "sizeChartType", "brandId", "manufacturerIds", "responsiblePersonIds",
     "isCodOpen", "productCertifications", "mainImgPlatformVideoId", "mainImgVideoUrl",
 }
-
-# 列表项按这些字段配对「源 -> 译文」，而不是纯按下标。
 _STRUCTURAL_IDS = ("attrId", "attrValueId", "attributeId", "id")
-
 TEXT_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "subtitle": ("subTitle", "subtitle", "shortTitle", "productName"),
 }
-
-
 def _contains_cjk(value: Any) -> bool:
     return isinstance(value, str) and bool(_CJK.search(value))
-
-
 def _field_status(source: Any, translated: Any, *, protected: bool = False) -> str:
     if source in (None, "", [], {}):
         return "not_present"
@@ -48,8 +28,6 @@ def _field_status(source: Any, translated: Any, *, protected: bool = False) -> s
     if translated in (None, "") or _contains_cjk(translated):
         return "missing"
     return "translated"
-
-
 def _aggregate_status(statuses: Iterable[str]) -> str:
     values = list(statuses)
     if not values or all(value == "not_present" for value in values):
@@ -61,21 +39,13 @@ def _aggregate_status(statuses: Iterable[str]) -> str:
     if "preserved" in values:
         return "preserved"
     return "not_required"
-
-
 def _coverage_tree(source: Any, translated: Any, path: str, *,
                    protected: bool = False) -> tuple[dict[str, str], list[str]]:
-    """返回某个值及其所有嵌套文本路径的状态。
-
-    翻译接口对 SKU 属性和商品属性返回嵌套数组。只检查容器会把「漏翻的值」
-    标成已翻译，所以每个源叶子都单独判定。
-    """
     if protected:
         return ({path: _field_status(source, translated, protected=True)}, [])
     if isinstance(source, str) or source is None or isinstance(source, (int, float, bool)):
         status = _field_status(source, translated)
         return ({path: status}, [path] if status == "missing" else [])
-
     if isinstance(source, Mapping):
         if not source:
             return ({path: "not_present"}, [])
@@ -95,7 +65,6 @@ def _coverage_tree(source: Any, translated: Any, path: str, *,
         if fields[path] == "missing":
             missing.append(path)
         return fields, missing
-
     if isinstance(source, list):
         if not source:
             return ({path: "not_present"}, [])
@@ -132,17 +101,10 @@ def _coverage_tree(source: Any, translated: Any, path: str, *,
         if fields[path] == "missing":
             missing.append(path)
         return fields, missing
-
     status = _field_status(source, translated)
     return ({path: status}, [path] if status == "missing" else [])
-
-
 def translation_coverage(source: Mapping[str, Any], translated: Mapping[str, Any],
                          target_language: str = "ms") -> dict[str, Any]:
-    """逐字段报告翻译覆盖情况，并列出仍有中文的路径。
-
-    缺字段会显式出现在报告里；只要源字段本来含中文，就会阻止自动保存。
-    """
     fields: dict[str, str] = {}
     missing: list[str] = []
     for key, value in source.items():
@@ -155,12 +117,10 @@ def translation_coverage(source: Mapping[str, Any], translated: Mapping[str, Any
         tree, tree_missing = _coverage_tree(value, translated_value, key)
         fields.update(tree)
         missing.extend(tree_missing)
-
     for alias in TEXT_FIELD_ALIASES["subtitle"]:
         if alias in source or alias in translated:
             fields.setdefault(
                 alias, _field_status(source.get(alias), translated.get(alias)))
-
     missing.extend(name for name, status in fields.items() if status == "missing")
     missing = list(dict.fromkeys(missing))
     return {

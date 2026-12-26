@@ -1,6 +1,4 @@
-"""services 包：业务层（不感知 HTTP）。"""
 from __future__ import annotations
-
 __all__ = [
     "account_service",
     "category_service",

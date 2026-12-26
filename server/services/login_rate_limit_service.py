@@ -1,35 +1,24 @@
-"""Persistent attempt throttling for the public password login endpoint."""
 from __future__ import annotations
-
 import hashlib
 import hmac
 import time
-
 from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
 from core.config import get_settings
 from db.session import SessionLocal
 from models.login_rate_limit import LoginRateLimit
-
 WINDOW_SECONDS = 15 * 60
 MAX_FAILURES = 5
 LOCK_SECONDS = 15 * 60
-
-
 def _bucket_key(kind: str, value: str, namespace: str = "login") -> str:
     secret = get_settings().local_secret().encode("utf-8")
     message = f"{kind}\0{value}" if namespace == "login" else (
         f"{namespace}\0{kind}\0{value}")
     return hmac.new(secret, message.encode(), hashlib.sha256).hexdigest()
-
-
 def bucket_keys(ip: str, username: str, *, namespace: str = "login") -> tuple[str, str]:
     return (_bucket_key("ip", ip, namespace),
             _bucket_key("username", username, namespace))
-
-
 def _session_insert(db):
     dialect = db.get_bind().dialect.name
     if dialect == "sqlite":
@@ -37,10 +26,7 @@ def _session_insert(db):
     if dialect == "postgresql":
         return pg_insert(LoginRateLimit)
     raise RuntimeError(f"Unsupported database for login throttling: {dialect}")
-
-
 def blocked_retry_after(ip: str, username: str, *, namespace: str = "login") -> int:
-    """Return the active lock duration without charging successful logins."""
     now = time.time()
     keys = bucket_keys(ip, username, namespace=namespace)
     with SessionLocal() as db:
@@ -51,8 +37,6 @@ def blocked_retry_after(ip: str, username: str, *, namespace: str = "login") -> 
             .limit(1)
         )
     return max(0, int(until - now + 0.999)) if until else 0
-
-
 def reserve(
     ip: str,
     username: str,
@@ -61,13 +45,6 @@ def reserve(
     ip_limit: int = MAX_FAILURES,
     username_limit: int = MAX_FAILURES,
 ) -> int:
-    """Atomically charge one attempt and return a lock delay, if already blocked.
-
-    Public code requests use this instead of a check followed by a separate
-    write, so concurrent requests cannot all pass the same five-attempt window.
-    The row locks are honoured by PostgreSQL and are harmless on SQLite, where
-    the write transaction serializes the operation.
-    """
     now = time.time()
     cutoff = now - WINDOW_SECONDS
     keys = bucket_keys(ip, username, namespace=namespace)
@@ -101,8 +78,6 @@ def reserve(
             row.locked_until = now + LOCK_SECONDS if next_count >= limit else 0
         db.commit()
     return 0
-
-
 def record_failure(
     ip: str,
     username: str,
@@ -111,7 +86,6 @@ def record_failure(
     ip_limit: int = MAX_FAILURES,
     username_limit: int = MAX_FAILURES,
 ) -> None:
-    """Charge failed authentication to source-IP and account buckets."""
     now = time.time()
     cutoff = now - WINDOW_SECONDS
     keys = bucket_keys(ip, username, namespace=namespace)
@@ -150,26 +124,17 @@ def record_failure(
             )
             db.execute(insert)
         db.commit()
-
-
 def clear_username(username: str, *, namespace: str = "login") -> None:
-    """Clear only the successful account's bucket; keep shared-IP failures."""
     key = _bucket_key("username", username, namespace)
     with SessionLocal() as db:
         db.execute(delete(LoginRateLimit).where(LoginRateLimit.bucket_key == key))
         db.commit()
-
-
 def clear(ip: str, username: str, *, namespace: str = "login") -> None:
-    """Clear a test/administrative pair of buckets explicitly."""
     keys = bucket_keys(ip, username, namespace=namespace)
     with SessionLocal() as db:
         db.execute(delete(LoginRateLimit).where(LoginRateLimit.bucket_key.in_(keys)))
         db.commit()
-
-
 def clear_ip(ip: str, *, namespace: str = "login") -> None:
-    """Clear a shared source-IP bucket, primarily for isolated tests."""
     key = _bucket_key("ip", ip, namespace)
     with SessionLocal() as db:
         db.execute(delete(LoginRateLimit).where(LoginRateLimit.bucket_key == key))

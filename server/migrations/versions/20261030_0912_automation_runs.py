@@ -1,15 +1,10 @@
-"""persist collect-box automation runs and per-item outcomes"""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261030_0912"
 down_revision: str | None = "20261030_0911"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-
 def upgrade() -> None:
     op.create_table(
         "automation_runs",
@@ -53,8 +48,6 @@ def upgrade() -> None:
     )
     op.create_index("ix_automation_run_items_run_status", "automation_run_items",
                     ["run_id", "process_status"])
-
-
 def downgrade() -> None:
     op.drop_index("ix_automation_run_items_run_status", table_name="automation_run_items")
     op.drop_table("automation_run_items")

@@ -1,14 +1,10 @@
-"""allow multiple software users to share one Miaoshou account."""
 from collections.abc import Sequence
-
 import sqlalchemy as sa
 from alembic import op
-
 revision: str = "20261102_1001"
 down_revision: str | None = "20261102_1000"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
 _OWNER_BACKFILL_QUERY = sa.text(
     "SELECT a.id, a.owner_operator_id, a.bound_by_operator_id, a.bound_at "
     "FROM accounts AS a "
@@ -17,8 +13,6 @@ _OWNER_BACKFILL_QUERY = sa.text(
     "           WHERE a2.owner_operator_id = a.owner_operator_id) "
     "ORDER BY a.owner_operator_id"
 )
-
-
 def upgrade() -> None:
     op.create_table(
         "account_bindings",
@@ -34,9 +28,6 @@ def upgrade() -> None:
         sa.UniqueConstraint("operator_id", name="uq_account_binding_operator"),
     )
     op.create_index("ix_account_bindings_account", "account_bindings", ["account_id"])
-
-    # Preserve the legacy owner for existing users while making it an explicit
-    # binding. Duplicate rows are ignored so upgrades remain repeatable.
     connection = op.get_bind()
     rows = connection.execute(_OWNER_BACKFILL_QUERY).mappings()
     for row in rows:
@@ -51,8 +42,6 @@ def upgrade() -> None:
             "bound_by": row["bound_by_operator_id"],
             "bound_at": row["bound_at"] or 0.0,
         })
-
-
 def downgrade() -> None:
     connection = op.get_bind()
     unrepresentable = connection.execute(sa.text(

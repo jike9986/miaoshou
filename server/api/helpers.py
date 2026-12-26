@@ -1,13 +1,7 @@
-"""路由公共工具：查询参数解析、分页参数校验、异常安全调用。"""
 from __future__ import annotations
-
 from typing import Any
-
 from fastapi import Query
-
 from core import errors
-
-
 def parse_bool(value: Any, field: str, default: bool = False) -> bool:
     if value is None or value == "":
         return default
@@ -19,8 +13,6 @@ def parse_bool(value: Any, field: str, default: bool = False) -> bool:
     if text in {"0", "false", "no", "off"}:
         return False
     raise errors.validation(f"{field} 必须是布尔值（true / false）", field=field, value=value)
-
-
 def parse_int(value: Any, field: str, default: int, *, low: int | None = None,
               high: int | None = None) -> int:
     if value in (None, ""):
@@ -34,8 +26,6 @@ def parse_int(value: Any, field: str, default: int, *, low: int | None = None,
     if high is not None and number > high:
         raise errors.validation(f"{field} 不能大于 {high}", field=field, value=number)
     return number
-
-
 def parse_float(value: Any, field: str) -> float | None:
     if value in (None, ""):
         return None
@@ -43,8 +33,6 @@ def parse_float(value: Any, field: str) -> float | None:
         return float(str(value))
     except (TypeError, ValueError):
         raise errors.validation(f"{field} 必须是数字", field=field, value=value) from None
-
-
 def page_params(
     page: int = Query(default=1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(default=20, ge=1, le=100, alias="pageSize",

@@ -1,8 +1,5 @@
-"""Persistent execution snapshots for the collect-box automation workflow."""
 from __future__ import annotations
-
 from typing import Any
-
 from sqlalchemy import (
     JSON,
     Float,
@@ -15,14 +12,10 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
-
 from core.utils import now_ts
 from db.session import Base
-
-
 class AutomationRun(Base):
     __tablename__ = "automation_runs"
-
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     owner_operator_id: Mapped[int] = mapped_column(
         ForeignKey("operators.id", ondelete="CASCADE"), nullable=False)
@@ -35,16 +28,12 @@ class AutomationRun(Base):
     created_at: Mapped[float] = mapped_column(Float, default=now_ts, nullable=False)
     updated_at: Mapped[float] = mapped_column(Float, default=now_ts, nullable=False)
     finished_at: Mapped[float | None] = mapped_column(Float)
-
     __table_args__ = (
         Index("ix_automation_runs_owner_created", "owner_operator_id", "created_at"),
         Index("ix_automation_runs_account_shop", "account_id", "shop_id", "created_at"),
     )
-
-
 class AutomationRunItem(Base):
     __tablename__ = "automation_run_items"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[str] = mapped_column(
         ForeignKey("automation_runs.id", ondelete="CASCADE"), nullable=False)
@@ -67,7 +56,6 @@ class AutomationRunItem(Base):
     publish_result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[float] = mapped_column(Float, default=now_ts, nullable=False)
     updated_at: Mapped[float] = mapped_column(Float, default=now_ts, nullable=False)
-
     __table_args__ = (
         UniqueConstraint("run_id", "key", name="uq_automation_run_item_key"),
         Index("ix_automation_run_items_run_status", "run_id", "process_status"),
