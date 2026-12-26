@@ -290,7 +290,7 @@ PACKAGE_TABS: dict[str, tuple[str, str]] = {
 
 
 _package_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-PACKAGE_CACHE_TTL_SECONDS = 600.0
+PACKAGE_CACHE_TTL_SECONDS = 60.0
 
 
 def _is_too_large_error(exc: Exception) -> bool:
@@ -360,11 +360,14 @@ def order_packages(db: DbSession, operator: OperatorDep,
                    page: int = Query(default=1, ge=1),
                    pageSize: int = Query(default=20, ge=10, le=200),
                    tab: str = Query(default="all", description="订单处理 tab：all/waitProcess/waitShip/waitReceiverConfirm/cancelled/finished"),
+                   purchaseFilter: str = Query(default="all", description="待处理里按采购状态筛：all/notBought/bought"),
                    accountId: str | None = Query(default=None),
                    refresh: bool = Query(default=False)) -> dict[str, Any]:
     accounts = _accounts(db, operator, accountId)
     if tab and tab != "all" and tab not in PACKAGE_TABS:
         raise errors.validation(f"不支持的订单 tab：{tab}", field="tab")
+    if purchaseFilter not in {"all", "notBought", "bought"}:
+        raise errors.validation(f"不支持的采购筛选项：{purchaseFilter}", field="purchaseFilter")
     # 妙手接口按时间**升序**返回（page 1 是最老的），负责人要「最新的在最上面」。
     # 接口没有排序参数，只能把这一组全拉回来（pageSize=50 实测能一次拿完 19 条），
     # 自己按 gmtOrderStart 倒序再切片。
@@ -377,14 +380,15 @@ def order_packages(db: DbSession, operator: OperatorDep,
                 _package_cache.pop(cache_key, None)
             _purchase_map_cache.pop(prefix, None)
 
-    def fetch(item: tuple[Any, str]) -> tuple[Any, list[dict[str, Any]]]:
+    def fetch(item: tuple[Any, str]) -> tuple[Any, list[dict[str, Any]], bool]:
         account, key = item
         chunk = _all_packages(key, tab or "all")
         try:
             _annotate_purchase(chunk, _purchase_map(key))
+            annotated = True
         except Exception:  # noqa: BLE001 - 采购记录查不到就只显示包裹，不拖垮列表
-            pass
-        return account, chunk
+            annotated = False
+        return account, chunk, annotated
 
     # 多账号并发拉（线程里只做 MCP 调用，数据库不跨线程）
     if len(keys) > 1:
@@ -394,7 +398,9 @@ def order_packages(db: DbSession, operator: OperatorDep,
         fetched = [fetch(item) for item in keys]
 
     rows: list[dict[str, Any]] = []
-    for account, chunk in fetched:
+    all_annotated = True
+    for account, chunk, annotated in fetched:
+        all_annotated = all_annotated and annotated
         owner = account.name or f"账号 {account.id}"
         tags = purchase_stat_service.tags_for(db, account.id)
         for row in chunk:
@@ -405,14 +411,41 @@ def order_packages(db: DbSession, operator: OperatorDep,
             rows.append(one)
     rows.sort(key=lambda r: str(((r.get("orderInfo") or {}).get("gmtOrderStart")) or ""),
               reverse=True)
+
+    # ## 「未采购 / 已采购」在服务端筛、计数也取自这批行（2026-12-26）
+    #
+    # 负责人：「为什么没有订单还会显示数字」。
+    #
+    # 原来：数字来自 `/purchase/package-tabs`（另一次上游查询 + 各自 60 秒缓存），
+    # 列表却在**前端拿当前这一页**（pageSize 20）自己按 purchase.purchased 过滤。
+    # 两个来源、两个时刻、两种口径 → 数字说「未采购 19」，列表明明筛的是未采购
+    # 却一条都没有（第 2 页、或采购记录没注解上、或计数缓存比列表新）。
+    #
+    # 现在：筛选在服务端对**全量行**做，`waitProcessSplit` 也从同一批已注解的行
+    # 数出来随列表一起返回 —— 数字和列表同源、同一时刻，永远不会打架。
+    wait_split: dict[str, int] | None = None
+    if (tab or "all") == "waitProcess" and all_annotated:
+        not_bought = sum(
+            1 for row in rows
+            if not (row.get("purchase") or {}).get("purchased"))
+        wait_split = {"all": len(rows), "notBought": not_bought,
+                      "bought": len(rows) - not_bought}
+        if purchaseFilter != "all":
+            want = purchaseFilter == "bought"
+            rows = [row for row in rows
+                    if bool((row.get("purchase") or {}).get("purchased")) is want]
+    # 注解失败（采购记录查不到）时既不筛也不给计数：宁可不显示，不能显示错的。
+
     start = (page - 1) * pageSize
     return {
         "accountId": ",".join(str(a.id) for a in accounts),
         "page": page,
         "pageSize": pageSize,
         "tab": tab or "all",
+        "purchaseFilter": purchaseFilter,
         "total": len(rows),
         "list": rows[start:start + pageSize],
+        "waitProcessSplit": wait_split,
         "raw": None,
     }
 
@@ -422,7 +455,7 @@ def order_packages(db: DbSession, operator: OperatorDep,
 # 妙手界面每个 tab 后面带数量（待处理(19) 待打单发货(21) …）。接口不直接给计数，
 # 只能按 tab 各查一次取 total。5 个 tab = 5 次上游调用，所以缓存 2 分钟：
 # 刷新一次要点好几秒，不能每翻一页都重算。
-TAB_COUNTS_TTL_SECONDS = 600.0
+TAB_COUNTS_TTL_SECONDS = 60.0
 _tab_counts_cache: dict[str, tuple[float, dict[str, int | None]]] = {}
 _purchase_map_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 _COUNTED_TABS = ("waitProcess", "waitShip", "waitReceiverConfirm", "finished", "cancelled")
@@ -626,7 +659,8 @@ def purchase_stats(db: DbSession, operator: OperatorDep,
                    accountId: str | None = Query(default=None),
                    tab: str = Query(default="waitProcess"),
                    opOrderPackageIds: str = Query(default="", description="只统计这些包裹（勾选的），逗号分隔"),
-                   platformItemIds: str = Query(default="", description="只统计这些产品（平台商品ID），逗号分隔")) -> dict[str, Any]:
+                   platformItemIds: str = Query(default="", description="只统计这些产品（平台商品ID），逗号分隔"),
+                   refresh: bool = Query(default=False, description="绕过缓存重新拉（重打标签用）")) -> dict[str, Any]:
     """把某个 tab 的订单商品按「款式 → 颜色 → 尺码数量」汇总。
 
     负责人 2026-12-24：有些不走采购的款（如廖娟的鞋）需要统计每个款每种颜色每个尺码
@@ -637,6 +671,11 @@ def purchase_stats(db: DbSession, operator: OperatorDep,
     if tab and tab != "all" and tab not in PACKAGE_TABS:
         raise errors.validation(f"不支持的订单 tab：{tab}", field="tab")
     keys = [_require_key(db, account) for account in accounts]
+    if refresh:
+        for key in keys:
+            prefix = key[-12:]
+            for name in [n for n in _package_cache if n.startswith(prefix)]:
+                _package_cache.pop(name, None)
 
     def pull(key: str) -> list[dict[str, Any]]:
         return _all_packages(key, tab or "waitProcess")
@@ -753,6 +792,7 @@ class StatTagRequest(CamelModel):
                                              description="要打标签的包裹：[{accountId, opOrderPackageId}]")
     accountId: str | None = Field(default=None, description="本次统计的账号")
     total: int = Field(default=0, description="本次统计总双数")
+    amount: float = Field(default=0, description="本次采购金额（人民币，卡片单价×双数）")
     userId: str = Field(default="", description="用户ID")
     styles: list[StatTagStyle] = Field(default_factory=list, description="各款汇总（写历史用）")
 
@@ -807,6 +847,7 @@ def purchase_stats_tag(payload: StatTagRequest, db: DbSession,
         "accountId": str(payload.accountId or ""),
         "accountName": name_map.get(str(payload.accountId or ""), ""),
         "total": int(payload.total or 0),
+        "amount": round(float(payload.amount or 0), 2),
         "userId": str(payload.userId or ""),
         "packages": sum(len(v) for v in by_account.values()),
         "styles": [{
@@ -923,24 +964,23 @@ def package_ship(payload: ShipRequest, db: DbSession,
     return {"opOrderPackageIds": ids, "result": result}
 
 
-@router.post("/packages/apply-missing-tracking", summary="一键申请运单号：把当前分组里没有运单号的包裹批量申请")
+@router.post("/packages/apply-missing-tracking", summary="一键申请运单号：只给没有运单号的包裹申请")
 def apply_missing_tracking(payload: PackageActionRequest, db: DbSession,
-                           operator: OperatorDep) -> dict[str, Any]:
+                           operator: OperatorDep,
+                           tab: str = Query(default="waitProcess")) -> dict[str, Any]:
+    """只挑「没有运单号」的包裹申请；已有运单号的一个都不碰。
+
+    2026-12-25：之前硬编码 pageSize=10 串行翻页，单子多时很慢；
+    现在复用 _all_packages（按 total 并发翻页 + 自适应 pageSize）。
+    """
     require_writable(db)
     account = _account(db, operator, payload.accountId)
     key = _require_key(db, account)
-    rows: list[dict[str, Any]] = []
-    for page in range(1, 21):
-        page_payload = _call(key, ORDER_PACKAGE_LIST_TOOL,
-                             {"page": page, "pageSize": 10, "appPackageTab": "waitProcess"})
-        chunk = _find_list(page_payload)
-        rows.extend(chunk)
-        if len(chunk) < 10:
-            break
+    rows = _all_packages(key, tab or "waitProcess")
     missing = [int(r["opOrderPackageId"]) for r in rows
                if r.get("opOrderPackageId") and not str(r.get("logisticsNo") or "").strip()]
     if not missing:
-        return {"applied": 0, "opOrderPackageIds": [], "message": "待处理里没有缺少运单号的包裹"}
+        return {"applied": 0, "opOrderPackageIds": [], "message": "这个分组里没有缺少运单号的包裹"}
     ids = missing[:200]
     result = _call(key, "orderPackageLogisticsBatchApply", {"opOrderPackageIds": ids})
     return {"applied": len(ids), "opOrderPackageIds": ids, "result": result}

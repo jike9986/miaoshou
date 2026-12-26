@@ -80,7 +80,20 @@ def continue_job(batch_id: str, background: BackgroundTasks, db: DbSession,
     return {"batch": batch_service.serialize(batch), "skipped": skipped}
 
 
-@router.delete("/{batch_id}")
+@router.post("/{batch_id}/pause")
+def pause_job(batch_id: str, db: DbSession, operator: OperatorDep,
+              accountId: str) -> dict[str, Any]:
+    """暂停一个正在跑的认领任务（2026-12-15 负责人：认领到采集箱加暂停功能）。
+
+    写完当前这件就收手：已写完的照常记成功，没动过的留在「待处理」，
+    批次状态变成「已暂停」。之后用「继续未完成（N 件）」接着跑 ——
+    上一轮建出的空壳载体按 carrier_id 复用，不会多建草稿。
+    """
+    require_writable(db)
+    account = account_service.require_account(db, accountId)
+    batch = claim_job_service.pause_job(db, batch_id, account.id, operator=operator)
+    db.commit()
+    return {"batch": batch_service.serialize(batch), "message": "已请求暂停，当前这件写完就停"}
 
 
 @router.delete("/{batch_id}")

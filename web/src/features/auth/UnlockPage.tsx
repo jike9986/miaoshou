@@ -36,6 +36,7 @@ import {
   Input,
   Skeleton,
   StatusBadge,
+  Switch,
   toast,
 } from "@/components/ui";
 import { PageContent, PageHeader } from "@/components/layout";
@@ -56,6 +57,9 @@ export interface AccountSwitcherProps {
   className?: string;
 }
 
+/** 「只看我绑定的账号」偏好（2026-12-26）。 */
+const ONLY_MINE_STORAGE_KEY = "account_scope_only_mine";
+
 export function AccountSwitcher({ compact = false, disabled = false, className }: AccountSwitcherProps = {}) {
   // 单机模式：本机令牌就能读连接状态，不必先登录软件账号。
   const { data: status } = useAuthStatus(true);
@@ -67,6 +71,45 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
     (state) => state.syncCurrentShopFromStorage);
   const connected = status?.connected ?? false;
   const activeAccountId = status?.accountId ?? null;
+
+  // ## 「只看我绑定的账号」（2026-12-26 负责人）
+  //
+  // 现场：管理员账号的账号下拉里能看到**其他人绑定的**账号（姓名 + 站点都能看到），
+  // 负责人要一个开关：「切换就只能看到我这个账号绑定的账号，就在名字前面加一个切换按键」。
+  //
+  // 后端 `account_summaries` 里管理员/老师才带 `ownerOperatorId` /
+  // `boundByOperatorId`（学员只看到自己那份，所以那边不需要这个开关）。
+  // 这里按「owner 或 boundBy 是我」过滤；**当前选中的账号永远保留**，
+  // 否则一旦切到别人账号再打开开关，下拉会变成空的。
+  const identity = useOperatorIdentity();
+  const myOperatorId = identity?.id ?? null;
+  const [onlyMine, setOnlyMine] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ONLY_MINE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const changeOnlyMine = (next: boolean): void => {
+    setOnlyMine(next);
+    try {
+      localStorage.setItem(ONLY_MINE_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      /* 存不进去不影响使用 */
+    }
+  };
+  const allAccounts = useMemo(() => status?.accounts ?? [], [status?.accounts]);
+  // 有归属信息时才值得给这个开关（学员那侧后端不返回归属字段）
+  const scopeToggleAvailable = allAccounts.some(
+    (account) => account.ownerOperatorId || account.boundByOperatorId);
+  const visibleAccounts = useMemo(() => {
+    if (!onlyMine || !myOperatorId) return allAccounts;
+    return allAccounts.filter((account) => (
+      account.ownerOperatorId === myOperatorId
+      || account.boundByOperatorId === myOperatorId
+      || account.id === activeAccountId
+    ));
+  }, [allAccounts, onlyMine, myOperatorId, activeAccountId]);
 
   // 登录/切换账号时回源一次店铺列表（2026-12-11）。
   //
@@ -111,7 +154,7 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
 
   if (!connected) return null;
 
-  const accountOptions = (status?.accounts ?? []).map((account) => ({
+  const accountOptions = visibleAccounts.map((account) => ({
     value: account.id,
     label: account.name,
   }));
@@ -124,13 +167,24 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
 
   return (
     <div className={cn("flex items-center gap-2", className)}>
-      {/* 账号切换 */}
+      {/* 账号切换。 */}
       {accountOptions.length > 0 ? (
         <DropdownSelect
           size="sm"
           className={compact ? "w-[124px]" : "w-[148px]"}
           disabled={switchDisabled}
           value={status?.accountId ?? null}
+          /* 「只看我」开关放进账号下拉最上面（2026-12-26 负责人），不在外面占位置 */
+          header={scopeToggleAvailable ? (
+            <Switch
+              checked={onlyMine}
+              onChange={changeOnlyMine}
+              disabled={disabled}
+              label="只看我"
+              aria-label="只看我绑定的账号"
+              className="h-6 text-[12px] leading-5 [&>span:last-child]:text-[12px] [&>span:last-child]:text-fg-secondary"
+            />
+          ) : undefined}
           onChange={(accountId) => {
             if (!accountId || accountId === status?.accountId) return;
             const target = (status?.accounts ?? []).find((item) => item.id === accountId);
@@ -202,6 +256,8 @@ export function AccountSwitcher({ compact = false, disabled = false, className }
 interface FormErrors {
   appId?: string;
   appSecret?: string;
+  /** 账号名称填错（例如把 MCP 密钥贴进来了）。 */
+  name?: string;
   form?: string;
 }
 
@@ -211,6 +267,7 @@ export function UnlockPage() {
   const reduced = useReducedMotion();
   const appIdField = useId();
   const secretField = useId();
+  const nameField = useId();
 
   // 单机模式：本机令牌就能读连接状态，不必先登录软件账号。
   // 注意：这里**不**再用 useOperatorIdentity 做门控 —— 未登录也要能看连接状态。
@@ -270,6 +327,15 @@ export function UnlockPage() {
     if (!editTarget) return;
     const name = editName.trim();
     if (!name) return;
+    // 账号名称不能是密钥（2026-12-26）：同连接表单那条校验
+    if (name.length > 24 && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(name)) {
+      toast.error("账号名称看起来像密钥", { description: "请填一个给人看的名（例如「吴丽玲」）" });
+      return;
+    }
+    if (editMcpKey.trim() && name === editMcpKey.trim()) {
+      toast.error("账号名称不能填 MCP 密钥", { description: "名称在上面，密钥在下面，两格别填反" });
+      return;
+    }
     setSavingEdit(true);
     try {
       if (name !== editTarget.name) {
@@ -315,6 +381,15 @@ export function UnlockPage() {
     else if (trimmedId.length > 256) next.appId = "AppID 不能超过 256 个字符";
     if (!trimmedSecret) next.appSecret = "请填写 AppSecret";
     else if (trimmedSecret.length > 512) next.appSecret = "AppSecret 不能超过 512 个字符";
+    // 账号名称不是密钥（2026-12-26）：字号很长的纯 ASCII 串基本是 MCP 密钥 /
+    // AppSecret 贴错格子了。名字里允许中文、字母、数字、空格和常见符号，
+    // 但不允许 24 字以上的纯 ASCII 长串。
+    const trimmedName = rememberName.trim();
+    if (trimmedName && trimmedName.length > 24 && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(trimmedName)) {
+      next.name = "账号名称看起来像密钥，请填一个给人看的名（例如「吴丽玲」）";
+    } else if (mcpKey.trim() && trimmedName && trimmedName === mcpKey.trim()) {
+      next.name = "账号名称不能填 MCP 密钥";
+    }
     if (!deploymentModeReady) next.form = "正在确认服务器连接模式，请稍后重试";
     setErrors(next);
     if (Object.keys(next).length > 0) return;
@@ -434,6 +509,28 @@ export function UnlockPage() {
               <CardTitle>账号凭据</CardTitle>
 
               <div className="mt-4 flex flex-col gap-4">
+                {/* 账号名称放在最上面（2026-12-26 负责人：「填了名字和 mcp
+                    保存之后名字变成 mcp 了」）。
+                    原来这一格叫「备注」，还排在「MCP 密钥」下面，两条都是纯文本
+                    输入框 —— 很容易把 MCP 密钥贴进名字里，或者以为名字要在 MCP
+                    那里填。现在名字单独一格、在最前、有明确标签，MCP 只留在下面。 */}
+                <Field
+                  label="账号名称"
+                  htmlFor={nameField}
+                  error={errors.name ?? null}
+                >
+                  <Input
+                    id={nameField}
+                    value={rememberName}
+                    maxLength={60}
+                    placeholder="不填就用「妙手」+ AppID 末四位"
+                    onChange={(event) => {
+                      setRememberName(event.currentTarget.value);
+                      if (errors.name) setErrors((prev) => ({ ...prev, name: undefined }));
+                    }}
+                  />
+                </Field>
+
                 <Field
                   label="AppID"
                   required
@@ -489,16 +586,6 @@ export function UnlockPage() {
                     autoComplete="off"
                     spellCheck={false}
                     onChange={(event) => setMcpKey(event.currentTarget.value)}
-                  />
-                </Field>
-
-                <Field
-                  label="备注"
-                >
-                  <Input
-                    value={rememberName}
-                    maxLength={60}
-                    onChange={(event) => setRememberName(event.currentTarget.value)}
                   />
                 </Field>
 

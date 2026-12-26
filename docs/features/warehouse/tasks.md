@@ -375,3 +375,136 @@
 妙手类目树里 939912 这个叶子的 `nameChinese` 本身就叫 `Inline & Roller Skating`
 （`categories.name_cn` == `name`），不是本地翻译弄丢的。库里这种叶子共有 111 个
 （水果类：Apples, Salak & Pears…）。要中文要么在妙手改类目名，要么展示层补映射。
+
+## 认领到采集箱「暂停」（2026-12-15）
+
+负责人：「成品仓库认领到采集箱加入一个暂停功能」。
+
+- 后端：`POST /claim-jobs/{batchId}/pause?accountId=`（`api/claim_jobs.py`）。
+  协作式暂停：`claim_job_service` 里一个进程级 `threading.Event`（按 batchId），
+  接口置位、后台线程自己在循环里看。
+  - 还没开下一块 → 直接停；排队中（`pending`，等账号锁）也被暂停，不占锁。
+  - 块内：`carrier_service.collect_and_fill_carriers(should_pause=...)` ——
+    消费端写完当前这件就不再写入（已建出来的载体 ID 照常上报，续跑复用），
+    生产端的 `collect_carriers(should_stop=...)` 也不再复制新空草稿；
+    `CarrierPaused` 只是控制流，**绝不当失败记账**。
+  - 批次状态 → `paused`；本块里没轮到的商品退回 `pending`（「已暂停，尚未处理」），
+    `current_index` 只算已结束的件数；`paused_chunk` 时不跑 `_ensure_failure_reason`。
+  - 标志放进程内存（不放 `batch.settings`）：`run()` 会用自己会话里的 batch 对象
+    整体覆盖 settings，存库里会被下一次进度写入冲掉。进程重启则线程本身没了，
+    由 `recover_interrupted_on_startup` 收尾。
+- 续跑：现成的「继续未完成（N 件）」（`continue_job`）—— 捡 `pending/running/failed`，
+  并按 `BatchItem.carrier_id` 复用上一轮建出的空壳载体，不会多建草稿。
+- 前端：`ClaimJobsPanel` 在「进行中」的认领任务上多一个「暂停」按钮
+  （发布任务 `publish_job` 不给），提示「已请求暂停，当前这件写完就停」；
+  `stageLabels` 补 `pausing` / `paused`。
+- 顺带修掉：`api/claim_jobs.py` 里 `@router.delete("/{batch_id}")` 被写了两遍。
+
+### 测试
+
+`server/tests/test_claim_pause.py`（3 条）：暂停后批次变 paused、已写完的记 ok、
+没轮到的退回 pending、current_index 只算已结束的件数、「继续未完成」能捡回 pending；
+只有认领任务能暂停（publish_job 被拒）。
+
+其余认领/载体相关子集（test_claim_jobs、test_claim_continue、
+test_carrier_copy、test_claim_busy_wait*、test_carrier_source_per_item、
+test_claim_reconcile）与改动前对比：失败项完全一致，没有新增失败
+（`test_carrier_copy.py` 里那几条是本次之前就已经失败的）。
+顺带 `test_smoke.py::test_no_duplicate_route` 从失败变成通过（DELETE 重复装饰器修掉）。
+
+## 2026-12-26：账号名 / 批次店铺国家 / 账号切换过滤
+
+- **连接妙手「名字变成 mcp」**：生产审计里 `auth.connect {"name":
+  "mcp_f400d2f168b847398ac91325cbaaa3b8"}` —— 名字框原来叫「备注」且排在
+  「MCP 密钥」下面，两个都是纯文本框，用户把密钥贴进了名字格。
+  `UnlockPage`：账号名称移到最上面、标签改成「账号名称」、MCP 下方补一句
+  说明（只用于采购/订单）；提交与编辑弹窗都拦住「24 字以上纯 ASCII 串」和
+  「名字 == MCP 密钥」。
+- **批次店铺名后面带国家**：`claim_job_service._decorate_names` 多返回
+  `shopSiteNames`（`{shopId: 国家}`，用 `SITE_NAMES` 全称，不用妙手
+  `siteName` 的简称「马来」）。`ClaimJobsPanel` 显示成
+  `店铺 C xyj shop（马来西亚）`。测试：`tests/test_job_names.py` 新增 1 条。
+- **「只看我绑定的账号」开关**：`AccountSwitcher`（成品仓库/自动化顶部）
+  在账号下拉前面加 `全部账号 / 只看我的` 按钮（localStorage
+  `account_scope_only_mine`），按 `ownerOperatorId` / `boundByOperatorId`
+  过滤，当前选中账号永远保留；学员侧后端不返回归属字段时开关不出现。
+
+## 2026-12-26：认领大批量不再「卡住 / 报错停住」
+
+负责人：「采集认领的时候我看到 200 或者其他 300 或者几百的时候会卡住为什么，
+其次每次一认领多的就会错误，能不能不要报错一次认领完」。
+
+### 为什么「卡住」（不是死，是慢 + 会停）
+
+- 单件串行：一件要 4~5 次上游调用（复制载体 / 绑店 / 读快照 / 写商品 /
+  覆盖货源链接），同一 app_key 走一个 Pacer（0.55~1.5s/次）→ 实测
+  **3.2~3.7 秒/件**。200 件 ≈ 12 分钟，300 ≈ 19 分钟，784 ≈ 45 分钟。
+- 妙手抖动时熔断会**整账号静默停 60 秒**（`BREAKER_COOLDOWN_SECONDS`，
+  实测 16:05:46→16:07:49 有 130 秒无进展）。
+- 最要命的一条：**一件的瞬时失败会把整批掐停**（见下），剩下几百件停在
+  pending，界面上就是「部分失败 700/784 · 失败 4」。
+
+### 改了什么
+
+1. **`claim_job_service._claim_chunk_outcome`：单件「结果未知」不再掐断整批。**
+   能定位到具体商品（warehouseId / sourceIndex / 唯一缺失+唯一失败）的
+   `certain=False`、`stage=collect_box_verify` 等，只把那一件记成 failed
+   （文案前缀「结果未知，请先核对采集箱：」），`known_outcome=True`，
+   后面的块继续跑。定位不到的（多条缺失只有一句聚合错误、身份对不上、
+   claimed 缺失）仍然整批停 —— 那才是真说不清。
+   依据：2026-12-11 起 `carrier_id` 逐件落库，续跑复用同一个草稿，不会重复建。
+2. **`carrier_service.collect_and_fill_carriers`：单件瞬时失败原地重试。**
+   消费端对某一件的写入失败，若 `failureDetails` 全是 `certain=False`
+   （timeout / unknown / unreachable / 5xx），或异常是
+   `_is_retryable_copy_error` 认的那种，则**重试同一件**最多
+   `CARRIER_ITEM_RETRY_ROUNDS`(3) 轮，停顿 `_retry_pause_seconds(client)`
+   （跟着熔断器走），期间可被暂停打断（`_sleep_unless_paused`）。
+   安全前提：载体草稿已建出并落库，重试只是往同一个草稿覆盖写；
+   业务错误（字段超长 / 类目不存在 / 价格盖不住成本）不重试。
+   新事件 `stage=fill_retry`（带 `attempt` / `rounds` / `reason`）。
+3. **`claim_job_service.run` 的 `carrier_created` 记账下标修对了。**
+   `sourceIndex` 是**组内**下标，旧代码写成 `item_ids[index]`（整批列表）——
+   第 0 组碰巧对，第 1 组往后全部写到前 100 行上。线上证据
+   （clm_7e3eb01f401a）：第 0–99 行 `carrier_id` 齐全，第 100 行往后全是
+   `stage=covered` 但 `carrier_id=None` → 续跑复用清单漏掉 90% 的商品。
+   改成 `chunk_ids[index]`。
+4. **前端**：`stageLabels` 补 `fill_retry`，`claimStageHint` 对 `fill_retry`
+   说「妙手抖动，正在重试这一件（第 N / 3 次）」。
+
+### 测试
+
+- `tests/test_claim_jobs.py`：`test_mapped_but_uncertain_failure_keeps_running_next_chunk`
+  （原 `..._stops_...`，口径反转）、`test_unconfirmed_collect_box_result_marks_item_and_keeps_running`
+  （同上）、新增 `test_mapped_uncertain_failure_is_known_outcome_so_batch_continues`
+  与 `test_unmapped_uncertain_failure_still_stops`。
+- `tests/test_claim_item_retry.py`（新）：瞬时失败原地重试成功、业务失败不重试、
+  重试轮数有上限。
+- `tests/test_claim_resume_carrier.py`：新增 `test_carrier_id_is_written_to_the_right_chunk_rows`。
+
+## 2026-12-26：订单页计数与列表同源 + 「只看我的」改成开关
+
+负责人：「把这个只看我的/全部账号改成一个切换按键就行了，不要多余的解释，
+以及为什么没有订单还会显示数字」。
+
+- **「只看我的」改成开关**：`AccountSwitcher`（`web/src/features/auth/UnlockPage.tsx`）
+  原来是个按钮，文案在「只看我的 / 全部账号」之间翻，还带 `title` 说明
+  （「已隐藏 N 个他人账号」）。现在换成 UI 库现成的 `Switch`，固定标签
+  「只看我的」，去掉 title 与所有解释文案；localStorage 键仍是
+  `account_scope_only_mine`。
+- **「没有订单还显示数字」的根因**：待处理下面那排 `全部 / 未采购 / 已采购`
+  的数字来自 `/purchase/package-tabs`（另一次上游查询 + 独立 60 秒缓存），
+  而列表是在**前端拿当前这一页**（pageSize 20）自己按 `purchase.purchased`
+  过滤 —— 两个来源、两个时刻、两种口径，于是出现「数字说未采购 19，
+  列表却是『这个筛选项下没有订单』」（翻到第 2 页、采购记录没注解上、
+  或计数缓存比列表新都会中）。
+- **修法**：
+  - `GET /purchase/packages` 新增 `purchaseFilter`（all/notBought/bought），
+    **在服务端对全量行筛**再切片，`total` 是筛后的条数（翻页也对）。
+  - 同一响应里返回 `waitProcessSplit = {all, notBought, bought}`，
+    从**同一批已注解的行**数出来 —— 前端那排计数改用它，不再用 package-tabs
+    的 split；采购记录注解失败时返回 `null`，前端宁可不显示数字也不显示错的。
+  - 待处理这个顶层 tab 的数量也优先用 `split.all`（和「全部 20」一致）。
+  - 前端 `load()` 的 query 与模块缓存 key 都带上 `purchaseFilter`；切筛选重置页码。
+- 再调（同日）：开关从账号下拉外面挪进**账号下拉面板最上面**（`DropdownSelect` 新增
+  可选 `header` 槽位，放在搜索框之上、不参与选项选择，回车/空格不触发明细 commit），
+  标签缩短为「只看我」。

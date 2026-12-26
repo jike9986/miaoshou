@@ -140,7 +140,13 @@ def test_legacy_aggregate_failure_receipt_keeps_later_chunks_running(monkeypatch
         db.close()
 
 
-def test_unconfirmed_collect_box_result_stops_without_running_next_chunk(monkeypatch):
+def test_unconfirmed_collect_box_result_marks_item_and_keeps_running(monkeypatch):
+    """单件「采集箱还没确认到」只记那一件，整批继续跑（2026-12-26 口径）。
+
+    旧口径是整批停住（剩下 84 件 pending），现场界面上就是
+    「部分失败 700/784 · 失败 4」。负责人要求「不要报错，一次认领完」。
+    现在：唯一缺失 + 唯一失败 = 映射明确 → 记这一件 failed，后面的块照跑。
+    """
     init_db()
     db = SessionLocal()
     try:
@@ -173,18 +179,25 @@ def test_unconfirmed_collect_box_result_stops_without_running_next_chunk(monkeyp
         batch = claim_job_service.get(db, batch.id, account.id)
         items = batch_service.items_of(db, batch.id)
 
-        assert [len(call) for call in calls] == [100]
+        assert [len(call) for call in calls] == [100, 1]
         assert batch.status == "failed"
-        assert batch.current_index == 100
+        assert batch.current_index == 101
         assert [item.status for item in items[:99]] == ["ok"] * 99
         assert items[99].status == "failed"
         assert "结果未知" in items[99].message
-        assert items[100].status == "pending"
+        assert items[100].status == "ok"
     finally:
         db.close()
 
 
-def test_mapped_but_uncertain_failure_stops_without_running_next_chunk(monkeypatch):
+def test_mapped_but_uncertain_failure_keeps_running_next_chunk(monkeypatch):
+    """单件「结果未知」（certain=False）不再掐断整批（2026-12-26）。
+
+    现场（clm_7e3eb01f401a）：784 件跑到 600 块时妙手抖了 60 秒，4 件写入
+    失败（RemoteProtocolError / 连不上）→ 旧逻辑整批停 → 84 件 pending。
+    现在这 4 件只记自己 failed（文案带「结果未知，请先核对采集箱」），
+    后面的块继续跑完；续跑时载体 ID 已落库，复用同一个草稿，不会多建。
+    """
     init_db()
     db = SessionLocal()
     try:
@@ -203,10 +216,12 @@ def test_mapped_but_uncertain_failure_stops_without_running_next_chunk(monkeypat
         def publish(_db, payload, **_kwargs):
             calls.append(payload["items"])
             chunk = [item["warehouseId"] for item in payload["items"]]
-            return {"claimedWarehouseIds": chunk[:-1], "failures": [{
-                "warehouseId": chunk[-1], "certain": False,
-                "reason": "妙手接口超时",
-            }]}
+            if len(calls) == 1:
+                return {"claimedWarehouseIds": chunk[:-1], "failures": [{
+                    "warehouseId": chunk[-1], "certain": False,
+                    "reason": "妙手接口超时",
+                }]}
+            return {"claimedWarehouseIds": chunk, "failures": []}
 
         monkeypatch.setattr(claim_job_service.publish_service, "publish", publish)
         claim_job_service.run(batch.id)
@@ -214,12 +229,13 @@ def test_mapped_but_uncertain_failure_stops_without_running_next_chunk(monkeypat
         batch = claim_job_service.get(db, batch.id, account.id)
         items = batch_service.items_of(db, batch.id)
 
-        assert len(calls) == 1
+        assert len(calls) == 2
+        assert [item["warehouseId"] for item in calls[1]] == ["101"]
         assert batch.status == "failed"
-        assert batch.current_index == 100
+        assert batch.current_index == 101
         assert items[99].status == "failed"
         assert "结果未知" in items[99].message
-        assert items[100].status == "pending"
+        assert items[100].status == "ok"
     finally:
         db.close()
 
@@ -275,6 +291,38 @@ def test_failure_identity_mismatch_is_unknown():
     succeeded, messages, known = claim_job_service._claim_chunk_outcome(result, chunk)
 
     assert succeeded == {"1", "2"}
+    assert messages == {}
+    assert known is False
+
+
+def test_mapped_uncertain_failure_is_known_outcome_so_batch_continues():
+    """能定位到具体商品的「结果未知」不再整批停（2026-12-26）。"""
+    chunk = [{"warehouseId": str(value)} for value in range(1, 4)]
+    result = {
+        "claimedWarehouseIds": ["1", "2"],
+        "failures": [{"warehouseId": "3", "certain": False,
+                      "reason": "请求妙手接口失败：RemoteProtocolError"}],
+    }
+
+    succeeded, messages, known = claim_job_service._claim_chunk_outcome(result, chunk)
+
+    assert succeeded == {"1", "2"}
+    assert messages == {
+        "3": "结果未知，请先核对采集箱：请求妙手接口失败：RemoteProtocolError"}
+    assert known is True, "定位到具体商品的未知失败只算那一件，不能停整批"
+
+
+def test_unmapped_uncertain_failure_still_stops():
+    """定位不到具体商品的未知失败仍然整批停（说不清，不能瞎跑）。"""
+    chunk = [{"warehouseId": str(value)} for value in range(1, 4)]
+    result = {
+        "claimedWarehouseIds": ["1"],
+        "failures": [{"certain": False, "reason": "妙手接口超时"}],
+    }
+
+    succeeded, messages, known = claim_job_service._claim_chunk_outcome(result, chunk)
+
+    assert succeeded == {"1"}
     assert messages == {}
     assert known is False
 

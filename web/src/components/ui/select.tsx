@@ -140,6 +140,8 @@ export interface DropdownSelectProps<Value extends string = string> {
   /** 面板顶部搜索框（类目/店铺场景，§5.3） */
   searchable?: boolean;
   searchPlaceholder?: string;
+  /** 面板最上面那一条（筛选开关之类）：放在搜索框上面，不参与选项选择 */
+  header?: ReactNode;
   invalid?: boolean;
   disabled?: boolean;
   size?: FieldSize;
@@ -158,6 +160,7 @@ export function DropdownSelect<Value extends string = string>({
   placeholder = "请选择",
   searchable = false,
   searchPlaceholder = "搜索…",
+  header,
   invalid,
   disabled,
   size = "md",
@@ -290,6 +293,17 @@ export function DropdownSelect<Value extends string = string>({
             "overflow-hidden rounded-md border border-border bg-elevated shadow-2"
           )}
         >
+          {header !== undefined && (
+            /* 面板最上面那一条（开关之类）：不参与选项选择，回车/空格不触发 commit */
+            <div
+              className="border-b border-border-subtle px-2.5 py-1.5"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+              }}
+            >
+              {header}
+            </div>
+          )}
           {searchable && (
             <div className="border-b border-border-subtle p-1">
               <div className="relative flex items-center">

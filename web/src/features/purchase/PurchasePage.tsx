@@ -8,7 +8,7 @@
 // 包裹号 / 运单号（椭圆底，点击复制）、下单时间靠右。
 // 商品标题一行截断，数量跟在标题后面（>1 标红）。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ChevronDown, RefreshCw, Send, ShoppingCart, Truck } from "lucide-react";
 import { PageContent } from "@/components/layout";
@@ -74,6 +74,8 @@ interface PurchaseListResponse {
   pageSize: number;
   total: number | null;
   list: Record<string, unknown>[];
+  /** 待处理的全量「全部 / 未采购 / 已采购」计数（与 list 同源同刻，2026-12-26） */
+  waitProcessSplit?: { all?: number; notBought?: number; bought?: number } | null;
   raw: unknown;
 }
 
@@ -202,13 +204,6 @@ export function PurchasePage() {
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const allAccountsSelected =
     mcpAccounts.length > 0 && accountIds.length === mcpAccounts.length;
-  const accountLabel = allAccountsSelected
-    ? "全部"
-    : accountIds.length === 0
-      ? "选择账号"
-      : accountIds.length === 1
-        ? (mcpAccounts.find((item) => item.accountId === accountIds[0])?.name ?? "选择账号")
-        : `已选 ${accountIds.length} 个账号`;
   useEffect(() => {
     if (!accountMenuOpen) return;
     const handler = (event: MouseEvent): void => {
@@ -227,6 +222,39 @@ export function PurchasePage() {
   }, [accountIds]);
 
   const [tab, setTab] = useState<PurchaseTab>("packages");
+  // 统计只能选一个人（与订单的多选互不影响，单独记一个）
+  const [statsAccountId, setStatsAccountId] = useState<string>("");
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("purchase_stats_account") ?? "";
+      if (saved) setStatsAccountId(saved);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      if (statsAccountId) localStorage.setItem("purchase_stats_account", statsAccountId);
+    } catch {
+      /* ignore */
+    }
+  }, [statsAccountId]);
+  useEffect(() => {
+    if (mcpAccounts.length === 0) return;
+    if (statsAccountId && mcpAccounts.some((item) => item.accountId === statsAccountId)) return;
+    const fallback = accountIds.find((id) => mcpAccounts.some((item) => item.accountId === id))
+      ?? mcpAccounts[0]?.accountId ?? "";
+    if (fallback) setStatsAccountId(fallback);
+  }, [mcpAccounts, accountIds, statsAccountId]);
+  const accountLabel = tab === "stats"
+    ? (mcpAccounts.find((item) => item.accountId === statsAccountId)?.name ?? "选择账号")
+    : allAccountsSelected
+      ? "全部"
+      : accountIds.length === 0
+        ? "选择账号"
+        : accountIds.length === 1
+          ? (mcpAccounts.find((item) => item.accountId === accountIds[0])?.name ?? "选择账号")
+          : `已选 ${accountIds.length} 个账号`;
   const [statusTab, setStatusTab] = useState<PackageStatusTab>("waitProcess");
   const [purchaseFilter, setPurchaseFilter] = useState<PurchaseFilter>("all");
   const [page, setPage] = useState(1);
@@ -329,7 +357,7 @@ export function PurchasePage() {
 
   const load = useCallback(async (force = false): Promise<void> => {
     if (!accountId || tab === "stats") return;
-    const cacheKey = `purchase:list:${accountId}|${tab}|${statusTab}|${page}|${pageSize}`;
+    const cacheKey = `purchase:list:${accountId}|${tab}|${statusTab}|${purchaseFilter}|${page}|${pageSize}`;
     const cached = force ? null : cacheGet<PurchaseListResponse>(cacheKey);
     // 先用上次的数据渲染（离开采购页再回来也一样，模块缓存不随组件卸载丢失），
     // 接口回来再覆盖
@@ -348,7 +376,9 @@ export function PurchasePage() {
             page,
             pageSize,
             accountId,
-            ...(tab === "packages" ? { tab: statusTab } : {}),
+            // 「未采购 / 已采购」在服务端筛（2026-12-26）：前端只筛当前页会和
+            // 上面那排计数（全量）对不上，出现「没订单却显示 19」。
+            ...(tab === "packages" ? { tab: statusTab, purchaseFilter } : {}),
             ...(force && tab === "packages" ? { refresh: true } : {}),
           },
           timeoutMs: 120_000,
@@ -362,7 +392,7 @@ export function PurchasePage() {
     } finally {
       setLoading(false);
     }
-  }, [accountId, page, pageSize, tab, statusTab]);
+  }, [accountId, page, pageSize, tab, statusTab, purchaseFilter]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { void loadCounts(); }, [loadCounts]);
@@ -375,7 +405,7 @@ export function PurchasePage() {
     void (async () => {
       for (const value of others) {
         if (cancelled) return;
-        const cacheKey = `purchase:list:${accountId}|packages|${value}|1|${pageSize}`;
+        const cacheKey = `purchase:list:${accountId}|packages|${value}|all|1|${pageSize}`;
         if (cacheGet<PurchaseListResponse>(cacheKey)) continue;
         try {
           const result = await api.get<PurchaseListResponse>("/purchase/packages", {
@@ -393,13 +423,18 @@ export function PurchasePage() {
 
   const rows = data?.list ?? [];
   const allPackages = (tab === "packages" ? (rows as unknown as PackageRow[]) : []);
-  const packages = useMemo(() => {
-    if (statusTab !== "waitProcess" || purchaseFilter === "all") return allPackages;
-    return allPackages.filter((pkg) => {
-      const purchased = Boolean(pkg.purchase?.purchased);
-      return purchaseFilter === "notBought" ? !purchased : purchased;
-    });
-  }, [allPackages, statusTab, purchaseFilter]);
+  // 待处理的全量计数（与 list 同一批行、同一时刻；2026-12-26）。
+  // 采购记录没注解上时后端给 null → 整排筛选都不显示，宁可不显示也不显示错的。
+  const split = data?.waitProcessSplit ?? null;
+  // 注解失败（split=null）时这排筛选没有意义：回到「全部」，避免「筛选还在、列表没筛」。
+  useEffect(() => {
+    if (tab === "packages" && statusTab === "waitProcess" && data
+      && !split && purchaseFilter !== "all") {
+      setPurchaseFilter("all");
+    }
+  }, [tab, statusTab, data, split, purchaseFilter]);
+  // 「未采购 / 已采购」由服务端筛（2026-12-26）：前端只在当前页筛会和全量计数打架。
+  const packages = allPackages;
 
   const missingKey = error instanceof ApiError && error.code === "MCP_KEY_INVALID";
   const total = data?.total ?? rows.length;
@@ -413,8 +448,9 @@ export function PurchasePage() {
         opOrderPackageIds: [pkg.opOrderPackageId],
       }, { timeoutMs: 120_000 });
       toast.success("已提交申请运单号", { description: pkg.appPackageNo });
-      await load();
-      await loadCounts();
+      // 申请后立刻绕过缓存重拉（不然还是旧数据，看起来像没生效）
+      await load(true);
+      await loadCounts(true);
     } catch (caught) {
       toast.error("申请运单号失败", { description: apiErrorMessage(caught) });
     } finally {
@@ -429,6 +465,7 @@ export function PurchasePage() {
     if (!accountId) return;
     setBulkApplying(true);
     try {
+      // 只申请「还没有运单号」的包裹：已经有运单号的一个都不碰
       const picked = selectedPackages().filter((pkg) => !pkg.logisticsNo && pkg.opOrderPackageId);
       if (picked.length > 0) {
         await api.post("/purchase/packages/apply-tracking", {
@@ -449,8 +486,8 @@ export function PurchasePage() {
         }
       }
       setSelected(new Set());
-      await load();
-      await loadCounts();
+      await load(true);
+      await loadCounts(true);
     } catch (caught) {
       toast.error("申请运单号失败", { description: apiErrorMessage(caught) });
     } finally {
@@ -666,9 +703,10 @@ export function PurchasePage() {
     );
   };
 
-  const split = tabCounts.waitProcessSplit;
-  const filterChips: { key: PurchaseFilter; label: string; count: number | null | undefined }[] = [
-    { key: "all", label: "全部", count: tabCounts.counts.waitProcess },
+  // 计数跟列表同源（2026-12-26）：都取自 `/purchase/packages` 的同一批行，
+  // 不再用另一次查询的 `package-tabs`（那边有独立 60 秒缓存，会和列表打架）。
+  const filterChips: { key: PurchaseFilter; label: string; count: number | undefined }[] = [
+    { key: "all", label: "全部", count: split?.all },
     { key: "notBought", label: "未采购", count: split?.notBought },
     { key: "bought", label: "已采购", count: split?.bought },
   ];
@@ -705,19 +743,21 @@ export function PurchasePage() {
                 role="listbox"
                 className="absolute left-0 right-0 top-[calc(100%+4px)] z-40 overflow-hidden rounded-md border border-border bg-elevated shadow-2"
               >
-                <div className="p-1">
-                  <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] hover:bg-surface-hover">
-                    <Checkbox
-                      size="sm"
-                      checked={allAccountsSelected}
-                      onChange={(checked) => {
-                        setAccountIds(checked ? mcpAccounts.map((item) => item.accountId) : []);
-                        setPage(1);
-                      }}
-                    />
-                    <span>全部</span>
-                  </label>
-                </div>
+                {tab === "packages" ? (
+                  <div className="p-1">
+                    <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] hover:bg-surface-hover">
+                      <Checkbox
+                        size="sm"
+                        checked={allAccountsSelected}
+                        onChange={(checked) => {
+                          setAccountIds(checked ? mcpAccounts.map((item) => item.accountId) : []);
+                          setPage(1);
+                        }}
+                      />
+                      <span>全部</span>
+                    </label>
+                  </div>
+                ) : null}
                 <div className="border-t border-border-subtle p-1">
                   {mcpAccounts.map((item) => (
                     <label
@@ -726,13 +766,20 @@ export function PurchasePage() {
                     >
                       <Checkbox
                         size="sm"
-                        checked={accountIds.includes(item.accountId)}
+                        checked={tab === "stats"
+                          ? statsAccountId === item.accountId
+                          : accountIds.includes(item.accountId)}
                         onChange={(checked) => {
-                          setAccountIds((prev) =>
-                            checked
-                              ? prev.includes(item.accountId) ? prev : [...prev, item.accountId]
-                              : prev.filter((x) => x !== item.accountId),
-                          );
+                          if (tab === "stats") {
+                            // 统计只能选一个人：点另一个 = 自动切过去
+                            if (checked) setStatsAccountId(item.accountId);
+                          } else {
+                            setAccountIds((prev) =>
+                              checked
+                                ? prev.includes(item.accountId) ? prev : [...prev, item.accountId]
+                                : prev.filter((x) => x !== item.accountId),
+                            );
+                          }
                           setPage(1);
                         }}
                       />
@@ -748,9 +795,9 @@ export function PurchasePage() {
 
       {tab === "stats" ? (
         <StatsPanel
-          accountId={accountId}
+          accountId={statsAccountId || null}
           accountsLabel={mcpAccounts
-            .filter((item) => accountIds.includes(item.accountId))
+            .filter((item) => item.accountId === statsAccountId)
             .map((item) => item.name)
             .join("、")}
         />
@@ -765,11 +812,13 @@ export function PurchasePage() {
             items={PACKAGE_STATUS_TABS.map((item) => ({
               value: item.value,
               label: <span className="text-[13px]">{item.label}</span>,
-              count: tabCounts.counts[item.value] ?? null,
+              count: item.value === "waitProcess" && statusTab === "waitProcess" && split
+                ? (split.all ?? null)
+                : (tabCounts.counts[item.value] ?? null),
             }))}
           />
 
-          {statusTab === "waitProcess" ? (
+          {statusTab === "waitProcess" && split ? (
             <div className="flex flex-wrap items-center gap-1">
               {filterChips.map((chip) => {
                 const active = purchaseFilter === chip.key;
@@ -777,7 +826,7 @@ export function PurchasePage() {
                   <button
                     key={chip.key}
                     type="button"
-                    onClick={() => setPurchaseFilter(chip.key)}
+                    onClick={() => { setPurchaseFilter(chip.key); setPage(1); }}
                     className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors duration-fast ${
                       active
                         ? "bg-brand-50 font-medium text-brand-700"
@@ -831,16 +880,16 @@ export function PurchasePage() {
               <EmptyState
                 icon={<ShoppingCart strokeWidth={1.5} />}
                 title="还没有账号配置妙手 MCP 密钥"
-                description="采购和订单走妙手 MCP 通道，需要先在设置里给账号填一次密钥。"
-                action={{ label: "去设置", onClick: () => navigate("/settings?tab=mcp") }}
+                description="采购和订单走妙手 MCP 通道，需要先到「连接妙手」给账号填一次 MCP 密钥。"
+                action={{ label: "去连接妙手", onClick: () => navigate("/unlock") }}
               />
             )
           ) : missingKey ? (
             <EmptyState
               icon={<ShoppingCart strokeWidth={1.5} />}
               title="还没有配置妙手 MCP 密钥"
-              description="采购和订单走妙手 MCP 通道，需要先在设置里填一次密钥。"
-              action={{ label: "去设置", onClick: () => navigate("/settings?tab=mcp") }}
+              description="采购和订单走妙手 MCP 通道，需要先到「连接妙手」给账号填一次 MCP 密钥。"
+              action={{ label: "去连接妙手", onClick: () => navigate("/unlock") }}
             />
           ) : error ? (
             <ErrorState

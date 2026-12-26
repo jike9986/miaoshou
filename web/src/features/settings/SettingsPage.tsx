@@ -14,7 +14,7 @@
 //   · 「账号与权限」里原来「学员账号」和「兼容身份维护」两块内容几乎重叠，
 //     合并成一块。
 
-import { Calculator, Info, Plug, ScrollText, ShieldBan, Users } from "lucide-react";
+import { Calculator, Info, ScrollText, ShieldBan, Users } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { PageContent, PageHeader } from "@/components/layout/PageHeader";
 import { Tabs, tabId, tabPanelId } from "@/components/ui";
@@ -25,7 +25,6 @@ import { AuditLogPanel } from "@/features/settings/AuditLogPanel";
 import { PricingTemplatePanel } from "@/features/settings/PricingTemplatePanel";
 import { VersionPanel } from "@/features/settings/VersionPanel";
 import { LocalCachePanel } from "@/features/settings/LocalCachePanel";
-import { McpPanel } from "@/features/settings/McpPanel";
 import { WordsPage } from "@/features/words/WordsPage";
 import { SHOW_ACCOUNT_UI } from "@/lib/featureFlags";
 
@@ -34,7 +33,6 @@ export type SettingsTab =
   | "pricing"
   | "audit"
   | "words"
-  | "mcp"
   | "about";
 
 export interface SettingsPageProps {
@@ -47,7 +45,6 @@ const SETTINGS_TABS: SettingsTab[] = [
   "pricing",
   "audit",
   "words",
-  "mcp",
   "about",
 ];
 
@@ -69,7 +66,6 @@ export function SettingsPage({ initialTab = SHOW_ACCOUNT_UI ? "operators" : "abo
   const activeTab: SettingsTab = (() => {
     if (tab === "pricing" && allowPricing) return "pricing";
     if (tab === "words") return "words";
-    if (tab === "mcp") return "mcp";
     if (tab === "about") return "about";
     if (tab === "operators" && SHOW_ACCOUNT_UI) return "operators";
     if (tab === "audit" && canManage) return "audit";
@@ -88,7 +84,6 @@ export function SettingsPage({ initialTab = SHOW_ACCOUNT_UI ? "operators" : "abo
       ? [{ value: "audit", label: "审计日志", icon: <ScrollText className="size-3.5" /> }]
       : []),
     { value: "words", label: "违规词库", icon: <ShieldBan className="size-3.5" /> },
-    { value: "mcp", label: "妙手 MCP", icon: <Plug className="size-3.5" /> },
     { value: "about", label: "关于与更新", icon: <Info className="size-3.5" /> },
   ] as const;
 
@@ -122,7 +117,6 @@ export function SettingsPage({ initialTab = SHOW_ACCOUNT_UI ? "operators" : "abo
           {activeTab === "pricing" && <PricingTemplatePanel />}
           {activeTab === "audit" && canManage && <AuditLogPanel />}
           {activeTab === "words" && <WordsPage embedded />}
-          {activeTab === "mcp" && <McpPanel />}
           {activeTab === "about" && (
             <div className="flex flex-col gap-4">
               <VersionPanel />

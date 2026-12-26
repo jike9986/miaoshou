@@ -361,6 +361,14 @@ class CarrierError(errors.AppError):
         super().__init__(errors.CARRIER_UNAVAILABLE, message, status=422, details=details)
 
 
+class CarrierPaused(Exception):
+    """用户点了「暂停」：不再新建/覆盖载体，剩下的留给「继续未完成」。
+
+    只在 `collect_carriers` / `collect_and_fill_carriers` 内部传播，
+    由这两层自己接住 —— 它不是失败，绝不能被当成失败记账。
+    """
+
+
 # --- 链接池 ---------------------------------------------------------------
 def _pool(db: Session) -> dict[str, Any]:
     value = setting_service.get(db, LINK_POOL_KEY) or {}
@@ -1052,11 +1060,52 @@ def _retry_pause_seconds(client: MiaoshouClient) -> float:
                GATEWAY_COOLDOWN_MAX_SECONDS + CARRIER_ITEM_RETRY_PAUSE_SECONDS)
 
 
+def _fill_attempt_retryable(result: Mapping[str, Any] | None,
+                            exc: BaseException | None) -> bool:
+    """这一件「写入载体」刚失败了一次，值不值得原地再试（2026-12-26）。
+
+    判据与 `_is_retryable_copy_error` 同一套：
+      · 瞬时/不确定（timeout / unknown / unreachable / 5xx / 限流 / 网关抖动）→ 值得
+      · 业务错误（字段超长、类目不存在、价格盖不住成本…）→ 重试一万次也一样，放弃
+
+    `fill_carriers` 把逐件异常 catch 成 `failureDetails`（带 `certain` 标志），
+    所以两条路都要看：`result` 里全是不确定失败 → 可重试；抛出来的异常按
+    异常类型判。
+    """
+    if exc is not None:
+        if isinstance(exc, MiaoshouError):
+            return _is_retryable_copy_error(exc)
+        return False
+    details = [row for row in ((result or {}).get("failureDetails") or [])
+               if isinstance(row, Mapping)]
+    if not details:
+        return False
+    return all(row.get("certain") is False for row in details)
+
+
+def _sleep_unless_paused(seconds: float,
+                         should_pause: Callable[[], bool]) -> bool:
+    """睡 seconds 秒；期间用户点了暂停就立刻醒来并返回 True。
+
+    逐秒轮询而不是一次性 `time.sleep(20)`：暂停要能及时生效，用户不该
+    盯着界面等这 20 秒。
+    """
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if should_pause():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(1.0, remaining))
+
+
 def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                      progress: Callable[dict[str, Any], None] | None = None,
                      on_carrier: Callable[[int], None] | None = None,
                      max_rounds: int = 8,
                      preferred_urls: Iterable[str] | None = None,
+                     should_stop: Callable[[], bool] | None = None,
                      ) -> list[int]:
     """建载体，返回上游明确确认的新草稿 ID。
 
@@ -1117,6 +1166,10 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
     preferred_index = 0
     budget_started = time.monotonic()
     while len(details) < count and failures < max_rounds:
+        # 用户点了「暂停」：立刻收手。已经建出来的空草稿照样返回 ——
+        # 续跑（继续未完成）会按 carrier_id 复用它们，不会再多建。
+        if should_stop is not None and should_stop():
+            break
         # 整体预算：超了就明确报错，别让界面停在 0% 干等 17 分钟。
         #
         # 判据用「已建出多少 / 还缺多少」，用户能据此决定是重试那几件
@@ -1274,6 +1327,9 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                     round_targets.append(preferred[-1])
                 source_cursor += 1
             for target_index, target in enumerate(round_targets):
+                # 暂停：不再复制新的空草稿（已经复制出来的那些仍在 details 里）
+                if should_stop is not None and should_stop():
+                    break
                 # === 每件复制前，把公共箱链接改成这一件对应的货源 ===
                 #
                 # 顺序不能反：`claim_common_to_platform` 复制的是**当时的快照**，
@@ -1383,6 +1439,8 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 new_ids.append(detail_id)
                 if on_carrier:
                     on_carrier(detail_id)
+            if should_stop is not None and should_stop():
+                break
             if deferred == 0:
                 pending_copies = 0
                 break
@@ -1436,10 +1494,11 @@ def collect_carriers(db: Session, client: MiaoshouClient, *, count: int,
                 break
             if detail_id not in details:
                 details.append(detail_id)
-        if len(details) == before:
+        if (len(details) == before
+                and not (should_stop is not None and should_stop())):
             raise CarrierError("复制接口未返回新的商品 ID，请先检查采集箱，勿重复操作",
                                commonId=common_id, required=count)
-    if len(details) < count:
+    if len(details) < count and not (should_stop is not None and should_stop()):
         raise CarrierError(
             f"妙手没建出足够的空草稿（建出 {len(details)} 个，需要 {count} 个），"
             "请先检查采集箱再重试",
@@ -2728,6 +2787,7 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                               strict_readback: bool = False,
                               category_trees: dict[str, Mapping[str, Any] | bool] | None = None,
                               reuse_carriers: Mapping[int, int] | None = None,
+                              should_pause: Callable[[], bool] | None = None,
                               ) -> dict[str, Any]:
     """Create carriers while the consumer covers each one as soon as it arrives.
 
@@ -2785,6 +2845,24 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
             with progress_lock:
                 progress(event)
 
+    # 暂停（2026-12-15）：`should_pause()` 由认领任务传进来，读的是「用户点了暂停」。
+    # 缓存成 event，避免每建一件都去查一次库；一旦置上就再也不清（这次调用里
+    # 只有「停」一个含义，续跑是另一次调用）。
+    pause_event = threading.Event()
+
+    def pause_requested() -> bool:
+        if should_pause is None:
+            return False
+        if pause_event.is_set():
+            return True
+        try:
+            if should_pause():
+                pause_event.set()
+                return True
+        except Exception:  # noqa: BLE001 - 读标志失败不能拖垮认领
+            logger.warning("读取暂停标志失败，按未暂停处理", exc_info=True)
+        return False
+
     def publish_carrier(detail_id: int) -> None:
         nonlocal carrier_index
         # 跳过所有「已被复用占用」的下标，否则新载体和复用载体会撞号，
@@ -2794,6 +2872,10 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
         index = carrier_index
         carrier_index += 1
         ready.put((index, detail_id))
+        # 这一件载体已经建出来了，先入队（消费端会记下 carrier_id，续跑复用），
+        # 然后才停 —— 不在建成一半时中断，避免上游状态说不清。
+        if pause_requested():
+            raise CarrierPaused()
 
     # ## 复用已有载体（2026-12-11）
     #
@@ -2856,7 +2938,12 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                 return
             collect_carriers(db, client, count=missing,
                              progress=report, on_carrier=publish_carrier,
-                             preferred_urls=_preferred)
+                             preferred_urls=_preferred,
+                             # 只有认领任务会传 should_pause；正式发布保持原调用形态
+                             **({"should_stop": pause_requested} if should_pause else {}))
+        except CarrierPaused:
+            # 暂停是正常收手，不是失败 —— 已经建出来的载体在队列里，消费端照常收。
+            producer_errors.append(CarrierPaused())
         except Exception as exc:  # surfaced after any already-created carriers are covered
             producer_errors.append(exc)
         finally:
@@ -2871,6 +2958,7 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
     failure_details: list[dict[str, Any]] = []
     price_adjustments: list[dict[str, Any]] = []
     created: list[int] = []
+    paused = False
     # 类目树：调用方传了就复用（跨组共享），没传就本批自建。
     if category_trees is None:
         category_trees = {}
@@ -2883,7 +2971,11 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
         report({"stage": "carrier_created", "sourceIndex": index,
                 "detailId": str(detail_id), "total": len(payload_list),
                 "created": len(created)})
-
+        if paused or pause_requested():
+            # 用户点了暂停：这个载体已经建出来了（ID 已上报，续跑会复用），
+            # 但不再往里写 —— 剩下的一律不占队列，也不记失败。
+            paused = True
+            continue
         def report_item_progress(event: dict[str, Any], *,
                                  source_index: int = index) -> None:
             report({
@@ -2898,14 +2990,73 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
                 "created": len(created),
             })
 
-        try:
-            result = fill_carriers(
-                client, [detail_id], [payload_list[index]], shop_id=shop_id,
-                progress=report_item_progress, verify_readback=verify_readback,
-                strict_readback=strict_readback,
-                warehouse_id=warehouse_id,
-                category_trees=category_trees)
-        except Exception as exc:  # keep draining so the producer cannot block
+        # ## 单件瞬时失败原地重试（2026-12-26）
+        #
+        # 负责人：「每次一认领多的就会错误，能不能不要报错一次认领完」。
+        #
+        # 现场（clm_7e3eb01f401a，784 件，跑到 700 件停住）：整批 43 分钟里
+        # 妙手抖了一小会儿（16:05:46 传输连续失败 → 熔断 60 秒），恰好有 4 件
+        # 在抖动窗口里写入 → `fill_carriers` 逐件 catch 成
+        # `certain=False`（RemoteProtocolError / 「妙手连续连不上」）→
+        # 这 4 件把整块判成「结果未知」→ 剩下 84 件留在 pending 不跑了。
+        #
+        # 为什么可以原地重试（安全前提）：
+        #   · 载体草稿**已经建出来了**（上一步的 carrier_created 事件已经把
+        #     detailId 报给调用方并落库），重试只是往**同一个草稿**再写一次；
+        #   · `save_shop_collect_item_info` 是覆盖写，同 body 写两遍结果一样；
+        #   · `claim_to_shop` 绑店幂等（妙手返回 data=null 不报错）。
+        # 也就是说这里重试不会多出草稿、不会脏数据，只是把「上游抖一下」
+        # 从「这件失败 / 整批停住」降级成「晚 20 秒这件成功了」。
+        #
+        # 只重试瞬时/不确定的（certain=False，即 timeout/unknown/unreachable/5xx）；
+        # 业务错误（字段超长、类目不存在、价格盖不住成本）重试一万次也一样，
+        # 立刻放弃 —— 理由见 `_is_retryable_copy_error` 的 2026-11-30 注释。
+        result: dict[str, Any] | None = None
+        fatal: Exception | None = None
+        for fill_attempt in range(CARRIER_ITEM_RETRY_ROUNDS + 1):
+            try:
+                result = fill_carriers(
+                    client, [detail_id], [payload_list[index]], shop_id=shop_id,
+                    progress=report_item_progress, verify_readback=verify_readback,
+                    strict_readback=strict_readback,
+                    warehouse_id=warehouse_id,
+                    category_trees=category_trees)
+                fatal = None
+            except Exception as exc:  # keep draining so the producer cannot block
+                result = None
+                fatal = exc
+            if result is not None and result["saved"]:
+                break
+            if fill_attempt >= CARRIER_ITEM_RETRY_ROUNDS:
+                break
+            if not _fill_attempt_retryable(result, fatal):
+                break
+            if paused or pause_requested():
+                paused = True
+                break
+            pause = _retry_pause_seconds(client)
+            report({
+                "stage": "fill_retry",
+                "sourceIndex": index,
+                "detailId": str(detail_id),
+                "attempt": fill_attempt + 1,
+                "rounds": CARRIER_ITEM_RETRY_ROUNDS,
+                "processed": len(saved) + len(failed_sources),
+                "total": len(payload_list),
+                "verified": len(saved),
+                "failed": len(failed_sources),
+                "created": len(created),
+                "reason": f"妙手接口不稳定，等 {pause:.0f} 秒后重试这一件",
+            })
+            if _sleep_unless_paused(pause, pause_requested):
+                paused = True
+                break
+        if paused and (result is None or not result["saved"]):
+            # 重试途中用户点了暂停：这件已经建出载体但还没写完 → 不算失败，
+            # 留给「继续未完成」按 carrier_id 复用。
+            continue
+        if result is None:
+            exc = fatal or CarrierError("载体写入失败")
             failed_sources.append(index)
             reason = str(exc)[:200]
             failures.append(f"{detail_id}: {reason[:90]}")
@@ -2952,34 +3103,46 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
         })
 
     producer.join()
+    paused = paused or pause_requested()
     if producer_errors:
         exc = producer_errors[0]
-        # ## 永久错误必须原样往上抛，不能降级成一条 failures 字符串
-        #
-        # 2026-12-08 现场：账号 34（liuhaihua）没授权「阿里1688」采集源。
-        # `collect_carriers` 正确地 3.8 秒就抛了 `CarrierError(permanent=True)`，
-        # 但这个函数把它**折成一句 failures 文字**返回，`permanent` 标志在
-        # 这里蒸发 —— 上层的 publish_service 只看到「载体全部写入失败」，
-        # 照常重试 3 次 × 5 块，608 件的批次白跑 119.7 秒，界面上还是一条
-        # 通用的「处理失败或结果未知」。
-        #
-        # 所以：授权类 / 永久性错误直接重抛。已经建出来的空草稿由调用方
-        # 按原逻辑核对，这个标志只是一条「重试没有意义」的快车道。
-        if isinstance(exc, CarrierError) and (exc.details or {}).get("permanent"):
-            raise exc
-        # CarrierError 的 message 现在已经是给用户看的那句（「妙手接口超时，
-        # 请稍后重试…」）。再套一层「载体创建中断：」只会把结论淹掉，
-        # 而且「中断」「载体」都是内部词。技术原文单独放进 details。
-        if isinstance(exc, CarrierError):
-            message = str(exc)
-            technical = str((exc.details or {}).get("upstream") or "")[:200]
-        else:
-            message = _upstream_failure_hint(exc) if isinstance(exc, MiaoshouError) \
-                else str(exc)[:120]
-            technical = str(exc)[:200]
-        failures.append(message)
-        failure_details.append({"sourceIndex": len(created), "certain": False,
-                                "reason": message, "upstream": technical})
+        # 暂停不是错误：这条分支只把「真的出问题」的记成失败。
+        if not isinstance(exc, CarrierPaused):
+            # ## 永久错误必须原样往上抛，不能降级成一条 failures 字符串
+            #
+            # 2026-12-08 现场：账号 34（liuhaihua）没授权「阿里1688」采集源。
+            # `collect_carriers` 正确地 3.8 秒就抛了 `CarrierError(permanent=True)`，
+            # 但这个函数把它**折成一句 failures 文字**返回，`permanent` 标志在
+            # 这里蒸发 —— 上层的 publish_service 只看到「载体全部写入失败」，
+            # 照常重试 3 次 × 5 块，608 件的批次白跑 119.7 秒，界面上还是一条
+            # 通用的「处理失败或结果未知」。
+            #
+            # 所以：授权类 / 永久性错误直接重抛。已经建出来的空草稿由调用方
+            # 按原逻辑核对，这个标志只是一条「重试没有意义」的快车道。
+            if isinstance(exc, CarrierError) and (exc.details or {}).get("permanent"):
+                raise exc
+            # CarrierError 的 message 现在已经是给用户看的那句（「妙手接口超时，
+            # 请稍后重试…」）。再套一层「载体创建中断：」只会把结论淹掉，
+            # 而且「中断」「载体」都是内部词。技术原文单独放进 details。
+            if isinstance(exc, CarrierError):
+                message = str(exc)
+                technical = str((exc.details or {}).get("upstream") or "")[:200]
+            else:
+                message = _upstream_failure_hint(exc) if isinstance(exc, MiaoshouError) \
+                    else str(exc)[:120]
+                technical = str(exc)[:200]
+            failures.append(message)
+            failure_details.append({"sourceIndex": len(created), "certain": False,
+                                    "reason": message, "upstream": technical})
+
+    if paused:
+        # 暂停（2026-12-15）：没写完的那部分不算失败 —— 它们留在 pending，
+        # 用户点「继续未完成」时按 carrier_id 复用已建出的载体接着写。
+        return {"carriers": created, "saved": saved, "savedSources": saved_sources,
+                "failedSources": failed_sources, "failures": failures,
+                "failureDetails": failure_details,
+                "priceAdjustments": price_adjustments,
+                "warehouseId": warehouse_id, "paused": True}
 
     if len(created) < len(payload_list) and not producer_errors:
         failures.append(
@@ -2994,4 +3157,4 @@ def collect_and_fill_carriers(db: Session, client: MiaoshouClient, *,
             "failedSources": failed_sources, "failures": failures,
             "failureDetails": failure_details,
             "priceAdjustments": price_adjustments,
-            "warehouseId": warehouse_id}
+            "warehouseId": warehouse_id, "paused": False}

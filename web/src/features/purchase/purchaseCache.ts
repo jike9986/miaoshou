@@ -6,8 +6,8 @@
 
 const store = new Map<string, { ts: number; value: unknown }>();
 
-/** 5 分钟（后端缓存 10 分钟，前端比它短一点，避免显示太旧的数据） */
-export const PURCHASE_CACHE_TTL = 5 * 60 * 1000;
+/** 60 秒（后端缓存也是 60 秒）：先秒开显示上次数据，1 分钟内自动更新到最新 */
+export const PURCHASE_CACHE_TTL = 60 * 1000;
 
 export function cacheGet<T>(key: string, ttlMs = PURCHASE_CACHE_TTL): T | null {
   const hit = store.get(key);

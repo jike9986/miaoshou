@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -63,6 +64,67 @@ BUSY_WAIT_MAX_SECONDS = 10 * 60
 # 排队超过 2 小时说明前面那个卡住了，那时候报出来比无限等更好。
 ACCOUNT_QUEUE_STEP_SECONDS = 5
 ACCOUNT_QUEUE_MAX_SECONDS = 2 * 60 * 60
+
+
+# ---------------------------------------------------------------------------
+# 「暂停」（2026-12-15 负责人：成品仓库认领到采集箱加入一个暂停功能）
+#
+# 认领是**进程内后台线程**在跑（uvicorn 单 worker + BackgroundTasks）。
+# 所以暂停只能是协作式的：接口把标志置上，线程在自己的循环里看到就
+# 写完当前这件收手。已写完的结果照常落库，没动过的留在 pending ——
+# 这和「中断」不同，不是失败。
+#
+# 续跑走现成的「继续未完成」：continue_job 会捡 pending/running/failed，
+# 并按 BatchItem.carrier_id 复用上一轮建出来的空壳载体，不会多建草稿。
+#
+# 标志放进程内存而不是 settings 列，是因为 run() 会频繁用自己会话里
+# 的 batch 对象整体覆盖 settings —— 存库里会被下一次进度写入冲掉。
+# 进程重启后线程本身就没了，那时由 recover_interrupted_on_startup 收尾。
+# ---------------------------------------------------------------------------
+_PAUSE_LOCK = threading.Lock()
+_PAUSE_EVENTS: dict[str, threading.Event] = {}
+
+
+def pause_event(batch_id: str) -> threading.Event:
+    """取（或新建）某个批次的暂停标志。run() 与 request_pause() 共用同一个。"""
+    with _PAUSE_LOCK:
+        event = _PAUSE_EVENTS.get(batch_id)
+        if event is None:
+            event = threading.Event()
+            _PAUSE_EVENTS[batch_id] = event
+        return event
+
+
+def request_pause(batch_id: str) -> None:
+    pause_event(batch_id).set()
+
+
+def clear_pause(batch_id: str) -> None:
+    with _PAUSE_LOCK:
+        event = _PAUSE_EVENTS.pop(batch_id, None)
+    if event is not None:
+        event.clear()
+
+
+def pause_job(db: Session, batch_id: str, account_id: int,
+              operator: Operator | None = None) -> Batch:
+    """「暂停」一个正在跑（或排队中）的认领任务。
+
+    真正的收尾由后台线程自己写 —— 它才知道当前这件写完没有。
+    这里只置标志 + 把进度阶段改成 pausing，让界面立刻有反馈。
+    """
+    batch = get(db, batch_id, account_id, operator)
+    if (batch.settings or {}).get("kind") != KIND:
+        raise errors.validation("只有认领任务可以暂停", field="batchId")
+    if batch.status not in {"pending", "running"}:
+        raise errors.validation("这个任务已经结束，不需要暂停", field="batchId")
+    request_pause(batch_id)
+    batch.settings = {**(batch.settings or {}), "progress": {
+        **((batch.settings or {}).get("progress") or {}),
+        "stage": "pausing"}}
+    batch.updated_at = now_ts()
+    db.flush()
+    return batch
 
 
 def _is_permanent_error(exc: BaseException) -> bool:
@@ -608,27 +670,45 @@ def _claim_chunk_outcome(result: Any, chunk: list[dict[str, Any]]) -> tuple[
                 warehouse_id = warehouse_id or indexed_id
             has_failure_identity = (
                 has_failure_identity or bool(warehouse_id) or source_index is not None)
-            if (stage in {"collect_box_verify", "claim_result_unknown", "upstream_unknown"}
-                    or any(marker in reason for marker in (
-                        "结果未知", "尚未确认", "勿重复操作", "先检查采集箱"))):
-                return succeeded, messages, False
             if not reason:
                 return succeeded, messages, False
             if warehouse_id in succeeded:
                 return succeeded, messages, False
+            # ## 单件「结果未知」不再掐断整批（2026-12-26）
+            #
+            # 负责人：「每次一认领多的就会错误，能不能不要报错一次认领完」。
+            #
+            # 旧口径：任何一条 `certain=False`（或 stage=collect_box_verify 之类）
+            # 的失败 → 整块判「结果未知」→ `unknown_outcome_stop` → 剩下几百件
+            # 停在 pending，界面上就是「部分失败 700/784 · 失败 4」。
+            #
+            # 现场（clm_7e3eb01f401a，784 件）：妙手抖了 60 秒，恰好 4 件在抖动
+            # 窗口里写 → 这 4 件 uncertain → 剩下 84 件没跑。
+            #
+            # 「未知」的本意是「别把这一件再提交一次，可能已经建出草稿」。
+            # 那个顾虑只对**这一件**成立，而且 2026-12-11 起 carrier_id 已经
+            # 逐件落库（carrier_service → carrier_created 事件 → BatchItem），
+            # 续跑会复用同一个草稿，不会再建一份重复的。所以：
+            #   · 能定位到具体商品（warehouseId / sourceIndex）的失败 → 记在
+            #     那一件上（文案加「结果未知，请先核对采集箱」前缀），**整批继续跑**；
+            #   · 定位不到（多条缺失只给一句聚合错误、身份对不上、claimed 缺失）
+            #     → 仍然整块未知、整批停（那才是真的说不清）。
+            uncertain = (failure.get("certain") is False
+                         or stage in {"collect_box_verify",
+                                      "claim_result_unknown", "upstream_unknown"}
+                         or any(marker in reason for marker in (
+                             "结果未知", "尚未确认", "勿重复操作", "先检查采集箱")))
             if warehouse_id:
                 if warehouse_id not in missing:
                     return succeeded, messages, False
-                if warehouse_id in messages and messages[warehouse_id] != reason:
+                message = reason[:500]
+                if uncertain:
+                    message = f"结果未知，请先核对采集箱：{message}"[:500]
+                if warehouse_id in messages and messages[warehouse_id] != message:
                     return succeeded, messages, False
-                messages[warehouse_id] = reason[:500]
+                messages[warehouse_id] = message
             else:
                 has_unmapped_failure = True
-            if failure.get("certain") is False:
-                if warehouse_id in messages:
-                    messages[warehouse_id] = (
-                        f"结果未知，请先核对采集箱：{messages[warehouse_id]}")[:500]
-                return succeeded, messages, False
         elif not str(failure or "").strip():
             return succeeded, messages, False
         else:
@@ -640,6 +720,7 @@ def _claim_chunk_outcome(result: Any, chunk: list[dict[str, Any]]) -> tuple[
     if not has_failure_identity and len(missing) == 1 and len(failures) == 1:
         # Older responses omitted per-item identity. A single missing product
         # and a single explicit failure still have an unambiguous mapping.
+        only = failures[0]
         legacy_reasons = [
             str(value.get("reason") or value.get("message") or value.get("error") or "").strip()
             if isinstance(value, dict) else str(value or "").strip()
@@ -647,7 +728,19 @@ def _claim_chunk_outcome(result: Any, chunk: list[dict[str, Any]]) -> tuple[
         ]
         legacy_reasons = [reason for reason in legacy_reasons if reason]
         if legacy_reasons:
-            return succeeded, {next(iter(missing)): legacy_reasons[0][:500]}, True
+            message = legacy_reasons[0][:500]
+            # 唯一缺失 + 唯一失败 = 明确映射到那一件（2026-12-26）：即便这条是
+            # 「不确定」的（collect_box_verify / certain=False），也只算这一件
+            # 失败，整批继续跑 —— 同 `_claim_chunk_outcome` 上面那段说明。
+            uncertain = isinstance(only, dict) and (
+                only.get("certain") is False
+                or str(only.get("stage") or "").strip().lower() in {
+                    "collect_box_verify", "claim_result_unknown", "upstream_unknown"}
+                or any(marker in message for marker in (
+                    "结果未知", "尚未确认", "勿重复操作", "先检查采集箱")))
+            if uncertain:
+                message = f"结果未知，请先核对采集箱：{message}"[:500]
+            return succeeded, {next(iter(missing)): message}, True
     return succeeded, messages, False
 
 
@@ -676,24 +769,39 @@ def _decorate_names(db: Session, items: list[dict[str, Any]]) -> None:
     `Batch.shop_id` 可能是逗号分隔的多个店铺（发布任务会跨店），
     所以按逗号拆开逐个解析。查不到就退回原始数字 —— 宁可用 id 也不能空着。
     """
+    from core.constants import SITE_NAMES
     from models.account import Account
     from models.shop import Shop
 
     accounts = {str(row.id): (row.name or "") for row in db.query(Account).all()}
     # (account_id, 妙手shop_id) → 店铺名。同一个妙手店铺 id 可能挂在
     # 不同账号下（不同代理商），所以必须带 account_id 一起做键。
-    shops = {(str(row.account_id), str(row.shop_id)): (row.name or "")
+    #
+    # 2026-12-26：顺手把国家也带上。负责人：「从成品仓库认领到采集箱上面
+    # 批次上面的店铺名字后面加上对应的国家」—— 同一账号下往往挂好几个站点
+    # 的店铺（C xyj shop 是马来西亚、另一个是泰国），只写店铺名分不清发到哪。
+    #
+    # 国家名统一用 `SITE_NAMES`（马来西亚 / 越南 …）：妙手 `siteName` 字段
+    # 给的是简称「马来」，和下拉框里显示的「马来西亚」对不上。
+    shops = {(str(row.account_id), str(row.shop_id)):
+             (row.name or "",
+              SITE_NAMES.get(str(row.site or "").upper(), "") or (row.site_name or ""))
              for row in db.query(Shop).all()}
     for item in items:
         account_id = str(item.get("accountId") or "")
         item["accountName"] = accounts.get(account_id, "")
         names: list[str] = []
+        sites: dict[str, str] = {}
         for raw in str(item.get("shopId") or "").split(","):
             shop_id = raw.strip()
             if not shop_id:
                 continue
-            names.append(shops.get((account_id, shop_id)) or shop_id)
+            name, country = shops.get((account_id, shop_id), ("", ""))
+            names.append(name or shop_id)
+            if country and shop_id:
+                sites[shop_id] = country
         item["shopNames"] = names
+        item["shopSiteNames"] = sites
 
 
 def list_jobs(db: Session, account_id: int | None, limit: int,
@@ -825,6 +933,8 @@ def delete(db: Session, batch_id: str, account_id: int,
 
 def run(batch_id: str) -> None:
     db = SessionLocal()
+    # 暂停标志必须和 request_pause() 拿到同一个对象：先注册再往下跑。
+    pause_flag = pause_event(batch_id)
     try:
         batch = batch_service.get(db, batch_id)
         if (batch.settings or {}).get("kind") != KIND:
@@ -849,6 +959,21 @@ def run(batch_id: str) -> None:
         wait_started = time.monotonic()
         queued_notified = False
         while True:
+            if pause_flag.is_set():
+                # 还在排队（status 还是 pending）就被暂停：直接收尾，不拿账号锁。
+                db.rollback()
+                db.expire_all()
+                waiting = batch_service.get(db, batch_id)
+                if waiting.status in {"pending", "running"}:
+                    waiting.status = "paused"
+                    waiting.finished_at = now_ts()
+                    waiting.updated_at = now_ts()
+                    waiting.settings = {**(waiting.settings or {}), "progress": {
+                        **((waiting.settings or {}).get("progress") or {}),
+                        "stage": "paused"}}
+                    db.commit()
+                logger.info("Claim job %s 在排队阶段被暂停", batch_id)
+                return
             try:
                 # ## `blocking=False` 是必需的，不是可选优化（2026-12-07 事故）
                 #
@@ -935,10 +1060,16 @@ def run(batch_id: str) -> None:
         # while + 手动 `start += COPY_BATCH_SIZE` 之后，BUSY 分支的
         # `continue` 回到同一个 start，才是真正的「排队等锁再干活」。
         start = 0
+        # 用户点了「暂停」（2026-12-15）：这一轮收手，批次标成 paused。
+        paused_stop = False
         # 上游瞬时故障的重试计数（2026-12-07）。每块独立计数：
         # 一块成功后归零，下一块重新拥有完整的 3 次重试机会。
         upstream_retries = 0
         while start < len(source_items):
+            if pause_flag.is_set():
+                # 还没开下一块就被暂停：直接收手，后面的件留在 pending
+                paused_stop = True
+                break
             chunk = source_items[start:start + COPY_BATCH_SIZE]
             chunk_ids = item_ids[start:start + len(chunk)]
             for item_id in chunk_ids:
@@ -986,7 +1117,21 @@ def run(batch_id: str) -> None:
                     try:
                         index = int(event.get("sourceIndex") or 0)
                         carrier = int(event.get("detailId") or 0)
-                        item_id = item_ids[index] if 0 <= index < len(item_ids) else None
+                        # ## 下标必须换算成「整批」口径（2026-12-26 修）
+                        #
+                        # `sourceIndex` 是**本组**的下标（0..99），而 `item_ids`
+                        # 是整批的行 ID 列表。原来直接 `item_ids[index]`：
+                        #   · 第 0 组（start=0）碰巧对得上 → 一切正常；
+                        #   · 第 1 组往后（start=100/200/…）全部写到**前一组**的
+                        #     行上，后 90% 的商品 carrier_id 永远是空的。
+                        #
+                        # 线上证据（clm_7e3eb01f401a，784 件）：第 0–99 行
+                        # carrier_id 齐全，第 100 行往后全是 `stage=covered`
+                        # 但 `carrier_id=None`。后果是续跑复用清单（continue_job
+                        # 读 carrier_id）漏掉 90% 的商品 → 重建草稿、采集箱越跑越脏。
+                        #
+                        # 改成本组切片后再按下标取：`chunk_ids` 与 `chunk` 一一对应。
+                        item_id = chunk_ids[index] if 0 <= index < len(chunk_ids) else None
                         if item_id and carrier:
                             row = db.get(BatchItem, item_id)
                             if row is not None:
@@ -1046,6 +1191,8 @@ def run(batch_id: str) -> None:
                 finally:
                     progress_db.close()
             stop_after_chunk = False
+            # 本块跑着跑着被用户暂停了（2026-12-15）：没写完的件留在 pending
+            paused_chunk = False
             # 上游明确回「结果未知」才需要真正停下（与「这块失败」不同）。
             unknown_outcome_stop = False
             # 命中永久错误（账号未授权采集源 / 应用被禁用）：整批停止并单独记账。
@@ -1074,9 +1221,14 @@ def run(batch_id: str) -> None:
                 result = publish_service.publish(
                     db, body, _log_operator_id=batch.operator_id, _claim_progress=report,
                     _category_trees=category_trees,
-                    _reuse_carriers=reuse_map)
+                    _reuse_carriers=reuse_map,
+                    _should_pause=pause_flag.is_set)
+                paused_chunk = bool(isinstance(result, dict) and result.get("paused"))
                 succeeded, failure_messages, known_outcome = _claim_chunk_outcome(
                     result, chunk)
+                if paused_chunk:
+                    # 暂停：没写到的那部分不是「结果未知」，别按失败记账
+                    known_outcome = True
                 # 覆盖成功的标成 covered（2026-12-11）：与 carrier_stage="built"
                 # 一起构成「这件走到哪一步了」的完整状态。
                 #   built   = 载体建出来了，还没覆盖成功 → 续跑复用它的载体
@@ -1094,6 +1246,7 @@ def run(batch_id: str) -> None:
                 db.rollback()
                 succeeded = set()
                 failure_messages = {}
+                paused_chunk = False
                 # 「正被另一个任务占着」要排队等待，不能整批判失败（2026-12-04）。
                 #
                 # 现场：负责人 17:26 发起发布任务（68 件），17:28 又对同一批商品
@@ -1209,8 +1362,16 @@ def run(batch_id: str) -> None:
             db.expire_all()
             batch = batch_service.get(db, batch_id)
             rows = list(batch.results or [])
+            settled = 0
             for item_id in chunk_ids:
                 item = db.get(BatchItem, item_id)
+                if paused_chunk and item.detail_id not in succeeded:
+                    # 暂停（2026-12-15）：这一块里还没轮到的商品退回 pending ——
+                    # 「继续未完成」会捡它，且它的 carrier_id 已经有值（续跑复用）。
+                    item.status = "pending"
+                    item.message = "已暂停，尚未处理"
+                    item.attempt = max(0, int(item.attempt or 0) - 1)
+                    continue
                 item.status = "ok" if item.detail_id in succeeded else "failed"
                 if item.status == "ok":
                     item.message = "认领成功"
@@ -1220,7 +1381,8 @@ def run(batch_id: str) -> None:
                                         else "认领失败，旧版回执未提供单件原因"))
                 rows.append({"detailId": item.detail_id, "status": item.status,
                              "message": item.message, "at": now_ts()})
-            batch.current_index = start + len(chunk)
+                settled += 1
+            batch.current_index = start + (settled if paused_chunk else len(chunk))
             batch.results = rows
             batch.updated_at = now_ts()
             db.commit()
@@ -1246,23 +1408,31 @@ def run(batch_id: str) -> None:
             # 计数停在 3，后面每一块都会**一次重试都不做**直接判失败 ——
             # 一次持续的 504 会让整批后的所有块失去重试机会。
             upstream_retries = 0
+            if paused_chunk:
+                # 用户暂停（2026-12-15）：剩下的件留在 pending，不再往下跑
+                paused_stop = True
+                break
             if unknown_outcome_stop:
                 break
             # 只有真正处理完一块才推进；BUSY 等待和上游重试走的是上面的
             # `continue`，不会执行到这里，所以同一块会被重跑。
             start += COPY_BATCH_SIZE
-        batch.status = (
-            "failed"
-            if any(row.status == "failed" for row in batch_service.items_of(db, batch_id))
-            else "done"
-        )
+        if paused_stop:
+            batch.status = "paused"
+        else:
+            batch.status = (
+                "failed"
+                if any(row.status == "failed" for row in batch_service.items_of(db, batch_id))
+                else "done"
+            )
         batch.finished_at = now_ts()
         batch.settings = {**(batch.settings or {}), "progress": {
             **(batch.settings or {}).get("progress", {}), "stage": batch.status}}
-        # 失败件没有可读原因时补一条兜底，保证「有失败就一定有话可说」。
-        # 负责人（2026-12-08）：「这种各种各样的报错都要显示出来」——
-        # 界面上不能出现「失败 3 件」但一个字原因都没有的卡片。
-        _ensure_failure_reason(db, batch, batch_id)
+        if not paused_stop:
+            # 失败件没有可读原因时补一条兜底，保证「有失败就一定有话可说」。
+            # 负责人（2026-12-08）：「这种各种各样的报错都要显示出来」——
+            # 界面上不能出现「失败 3 件」但一个字原因都没有的卡片。
+            _ensure_failure_reason(db, batch, batch_id)
         db.commit()
     except Exception:
         db.rollback()
@@ -1298,3 +1468,5 @@ def run(batch_id: str) -> None:
             logger.exception("Could not finalize interrupted claim job %s", batch_id)
     finally:
         db.close()
+        # 线程结束就把暂停标志丢掉：这个批次不会再有人检查它了
+        clear_pause(batch_id)

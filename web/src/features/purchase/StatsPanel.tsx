@@ -6,7 +6,7 @@
 // 下半部分：统计数据（款号 → 颜色 → 尺码*数量 → N双 货代id），每个款式单独复制。
 //   「打标签」= 本地记今天 + 妙手包裹本地备注写当天日期；「统计历史」弹窗看每次打标签的记录。
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Copy, History, Plus, X } from "lucide-react";
+import { ChevronDown, Copy, History, Plus, X } from "lucide-react";
 import { RemoteImage } from "@/features/shared/RemoteImage";
 import {
   Button,
@@ -63,6 +63,7 @@ interface HistoryRow {
   accountId: string;
   accountName: string;
   total: number;
+  amount?: number;
   userId: string;
   packages: number;
   styles: HistoryStyle[];
@@ -77,10 +78,47 @@ interface StatsResponse {
   packages: { accountId: string; opOrderPackageId: string }[];
 }
 
+const todayText = (): string => {
+  const now = new Date();
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+};
+
+interface FrozenStat {
+  day: string;
+  at: string;
+  stats: StatsResponse;
+}
+
+const frozenKey = (accountId: string): string => `stats_frozen:${accountId}`;
+
+const readFrozen = (accountId: string): FrozenStat | null => {
+  try {
+    const raw = localStorage.getItem(frozenKey(accountId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && parsed.stats ? parsed as FrozenStat : null;
+  } catch {
+    return null;
+  }
+};
+
 const userIdKey = (accountId: string): string => `stats_user_id:${accountId}`;
 const productsKey = (accountId: string): string => `stats_products:${accountId}`;
 const namesKey = (accountId: string): string => `stats_names:${accountId}`;
 const pricesKey = (accountId: string): string => `stats_prices:${accountId}`;
+const cardsKey = (accountId: string): string => `stats_cards:${accountId}`;
+
+/** 卡片快照：产品不在当前订单里了也要显示图片/名字 */
+const readCardSnaps = (accountId: string): Record<string, { title: string; picUrl: string; code: string }> => {
+  try {
+    const raw = localStorage.getItem(cardsKey(accountId));
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+};
 
 const readPrices = (accountId: string): Record<string, string> => {
   try {
@@ -133,12 +171,17 @@ export function StatsPanel({
   const [statsLoading, setStatsLoading] = useState(false);
   const [userId, setUserId] = useState("");
   const [tagging, setTagging] = useState(false);
+  const [frozen, setFrozen] = useState<FrozenStat | null>(null);
   const [history, setHistory] = useState<HistoryRow[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyFrom, setHistoryFrom] = useState("");
+  const [historyTo, setHistoryTo] = useState("");
+  const [historyOpenKey, setHistoryOpenKey] = useState<string | null>(null);
   const [purchaseOpen, setPurchaseOpen] = useState(false);
   const [purchaseTime, setPurchaseTime] = useState("");
   const [names, setNames] = useState<Record<string, string>>({});
   const [prices, setPrices] = useState<Record<string, string>>({});
+  const [snapshots, setSnapshots] = useState<Record<string, { title: string; picUrl: string; code: string }>>({});
   const [editingNameId, setEditingNameId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
 
@@ -155,6 +198,8 @@ export function StatsPanel({
     setStats(null);
     setNames(readNames(accountId));
     setPrices(readPrices(accountId));
+    setSnapshots(readCardSnaps(accountId));
+    setFrozen(readFrozen(accountId));
     setEditingNameId(null);
     setUserId(localStorage.getItem(userIdKey(accountId)) ?? "");
   }, [accountId]);
@@ -265,12 +310,54 @@ export function StatsPanel({
     saveChosen(chosen.filter((item) => item !== id));
   };
 
+  // 选中的产品卡片：产品今天没出单（不在当前订单列表里）也照样显示，用快照兜底
   const cards = useMemo(
     () => chosen
-      .map((id) => products.find((product) => product.platformItemId === id))
+      .map((id) => {
+        const live = products.find((product) => product.platformItemId === id);
+        if (live) return live;
+        const snap = snapshots[id];
+        if (!snap) return null;
+        return {
+          platformItemId: id,
+          title: snap.title,
+          picUrl: snap.picUrl,
+          code: snap.code,
+          price: 0,
+          currency: "",
+          quantity: 0,
+          colors: [],
+        } as ProductRow;
+      })
       .filter((product): product is ProductRow => Boolean(product)),
-    [chosen, products],
+    [chosen, products, snapshots],
   );
+
+  // 产品列表刷新时，把选中的那几个的名字/图片存下来（明天没出单也能显示卡片）
+  useEffect(() => {
+    if (!accountId || products.length === 0) return;
+    setSnapshots((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const id of chosen) {
+        const product = products.find((item) => item.platformItemId === id);
+        if (!product) continue;
+        const snap = { title: product.title, picUrl: product.picUrl, code: product.code };
+        const old = prev[id];
+        if (!old || old.title !== snap.title || old.picUrl !== snap.picUrl || old.code !== snap.code) {
+          next[id] = snap;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      try {
+        localStorage.setItem(cardsKey(accountId), JSON.stringify(next));
+      } catch {
+        /* 存不进去不影响使用 */
+      }
+      return next;
+    });
+  }, [products, chosen, accountId]);
 
   const displayName = (product: ProductRow): string =>
     (names[product.platformItemId] || product.code || "").trim();
@@ -309,9 +396,20 @@ export function StatsPanel({
     return Number.isFinite(value) ? value : 0;
   };
 
-  const purchaseAmount = stats
-    ? stats.styles.reduce((sum, style) => sum + style.total * priceForStyle(style), 0)
-    : 0;
+  // 今天打过标签 → 显示固定为打标签那一刻的快照，后面再出新订单也不变
+  const frozenActive = frozen && frozen.day === todayText() ? frozen : null;
+  const shownStats = frozenActive ? frozenActive.stats : stats;
+
+  const amountOf = (target: StatsResponse | null): number =>
+    target ? target.styles.reduce((sum, style) => sum + style.total * priceForStyle(style), 0) : 0;
+  const purchaseAmount = amountOf(shownStats);
+
+  const historyShown = history.filter((row) => {
+    const day = row.at.slice(0, 10);
+    if (historyFrom && day < historyFrom) return false;
+    if (historyTo && day > historyTo) return false;
+    return true;
+  });
 
   const nameForStyle = (style: StatsStyle): string => {
     // 同名款会合并：优先按款号找，找不到再按标题找
@@ -322,24 +420,36 @@ export function StatsPanel({
     return (custom || style.code || product?.code || "—").trim() || "—";
   };
 
-  const stampNow = (): string => {
-    const now = new Date();
-    const pad = (value: number): string => String(value).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  };
+  const stampNow = (): string => todayText();
 
-  const tagStats = async (): Promise<void> => {
-    if (!stats || (stats.packages?.length ?? 0) === 0) return;
+  /** 打标签 / 重打标签：打完把这一刻的统计冻住，后面新出的单不再自动加进来 */
+  const tagStats = async (retag: boolean): Promise<void> => {
+    if (!accountId || !pickedKey) return;
     setTagging(true);
     try {
+      let target: StatsResponse | null = stats;
+      if (retag) {
+        // 重打标签：绕过缓存拉最新订单（含刚出的新单），再打
+        target = await api.get<StatsResponse>("/purchase/stats", {
+          query: { accountId, platformItemIds: pickedKey, refresh: true },
+          timeoutMs: 180_000,
+        });
+        cacheSet(`stats:result:${accountId}|${pickedKey}`, target);
+        setStats(target);
+      }
+      if (!target || (target.packages?.length ?? 0) === 0) {
+        toast.info("没有可统计的订单");
+        return;
+      }
       const data = await api.post<{ day: string; tagged: number; noted: number }>(
         "/purchase/stats/tag",
         {
-          packages: stats.packages,
-          accountId: accountId ?? "",
-          total: stats.total,
+          packages: target.packages,
+          accountId,
+          total: target.total,
+          amount: amountOf(target),
           userId,
-          styles: stats.styles.map((style) => ({
+          styles: target.styles.map((style) => ({
             name: nameForStyle(style),
             code: style.code,
             total: style.total,
@@ -347,8 +457,11 @@ export function StatsPanel({
           })),
         },
       );
+      const snapshot: FrozenStat = { day: data.day, at: stampNow(), stats: target };
+      setFrozen(snapshot);
+      localStorage.setItem(frozenKey(accountId), JSON.stringify(snapshot));
       toast.success(
-        `已打标签 ${data.day.slice(5)}（${data.tagged} 个包裹，妙手备注 ${data.noted} 个）`,
+        `${retag ? "已重打标签" : "已打标签"} ${data.day.slice(5)}（${data.tagged} 个包裹，妙手备注 ${data.noted} 个）`,
       );
       void loadHistory();
     } catch (caught) {
@@ -400,7 +513,7 @@ export function StatsPanel({
   };
 
   const copyPurchaseImage = async (): Promise<void> => {
-    if (!stats) return;
+    if (!shownStats) return;
     const lines: ImageLine[] = [
       { text: "采购单", size: 26, bold: true },
       { text: purchaseTime, size: 18, muted: true },
@@ -410,9 +523,9 @@ export function StatsPanel({
         gapBefore: 14,
       },
       { text: `总采购金额：￥${purchaseAmount > 0 ? purchaseAmount.toFixed(2) : "—"}`, size: 20 },
-      { text: `合计：${stats.total}双`, size: 20 },
+      { text: `合计：${shownStats.total}双`, size: 20 },
     ];
-    for (const style of stats.styles) {
+    for (const style of shownStats.styles) {
       lines.push({ text: `${nameForStyle(style)}  ${style.total}双`, size: 22, gapBefore: 22 });
       colorLines(style.colors).forEach((text) => lines.push({ text, size: 20 }));
     }
@@ -531,7 +644,7 @@ export function StatsPanel({
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-subtle px-3">
             <span className="text-[13px] font-medium leading-5 text-fg">统计数据</span>
             <span className="rounded-md bg-brand-50 px-2 py-0.5 text-[13px] font-semibold leading-5 text-brand-700">
-              {stats?.total ?? 0}双
+              {shownStats?.total ?? 0}双
             </span>
             <Input
               value={userId}
@@ -547,16 +660,16 @@ export function StatsPanel({
                 size="sm"
                 variant="secondary"
                 loading={tagging}
-                loadingText="打标签"
-                disabled={!stats || (stats.packages?.length ?? 0) === 0}
-                onClick={() => void tagStats()}
+                loadingText={frozenActive ? "重打标签" : "打标签"}
+                disabled={!shownStats || (shownStats.packages?.length ?? 0) === 0}
+                onClick={() => void tagStats(Boolean(frozenActive))}
               >
-                打标签
+                {frozenActive ? "重打标签" : "打标签"}
               </Button>
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={!stats}
+                disabled={!shownStats}
                 onClick={() => { setPurchaseTime(stampNow()); setPurchaseOpen(true); }}
               >
                 采购单
@@ -572,13 +685,13 @@ export function StatsPanel({
             </div>
           </div>
 
-          {statsLoading && !stats ? (
+          {statsLoading && !shownStats ? (
             <div className="p-3">
               <SkeletonRows rows={3} />
             </div>
-          ) : stats && stats.styles.length > 0 ? (
+          ) : shownStats && shownStats.styles.length > 0 ? (
             <div className="grid gap-3 p-3 [grid-template-columns:repeat(3,minmax(0,1fr))]">
-              {stats.styles.map((style) => (
+              {shownStats.styles.map((style) => (
                 <div
                   key={style.title}
                   className="flex min-w-0 flex-col rounded-md border border-border bg-surface p-3"
@@ -683,14 +796,14 @@ export function StatsPanel({
           <Button
             variant="secondary"
             icon={<Copy className="size-3.5" />}
-            disabled={!stats}
+            disabled={!shownStats}
             onClick={() => void copyPurchaseImage()}
           >
             复制图片
           </Button>
         )}
       >
-        {stats ? (
+        {shownStats ? (
           <div className="overflow-hidden rounded-lg border border-border bg-surface text-[13px] leading-5">
             <div className="flex items-start justify-between gap-4 border-b border-border px-4 py-3">
               <div>
@@ -698,7 +811,7 @@ export function StatsPanel({
                   {accountsLabel || "—"}{userId ? ` ${userId}` : ""}
                 </p>
                 <p className="mt-0.5 text-xs text-fg-muted">
-                  {purchaseTime} · 合计 {stats.total}双
+                  {purchaseTime} · 合计 {shownStats.total}双
                 </p>
               </div>
               <div className="text-right">
@@ -710,7 +823,7 @@ export function StatsPanel({
             </div>
 
             <ul className="divide-y divide-border-subtle">
-              {stats.styles.map((style) => (
+              {shownStats.styles.map((style) => (
                 <li key={style.title} className="px-4 py-2.5">
                   <p className="font-medium text-fg">
                     {nameForStyle(style)} · {style.total}双
@@ -734,39 +847,85 @@ export function StatsPanel({
         title="统计历史"
         size="lg"
       >
-        {history.length === 0 ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <span className="text-xs text-fg-muted">时间</span>
+          <input
+            type="date"
+            value={historyFrom}
+            aria-label="开始日期"
+            onChange={(event) => setHistoryFrom(event.currentTarget.value)}
+            className="h-7 rounded-sm border border-border bg-surface px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+          />
+          <span className="text-xs text-fg-muted">至</span>
+          <input
+            type="date"
+            value={historyTo}
+            aria-label="结束日期"
+            onChange={(event) => setHistoryTo(event.currentTarget.value)}
+            className="h-7 rounded-sm border border-border bg-surface px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+          />
+          {historyFrom || historyTo ? (
+            <button
+              type="button"
+              onClick={() => { setHistoryFrom(""); setHistoryTo(""); }}
+              className="rounded-sm px-1.5 py-0.5 text-xs text-fg-muted transition-colors duration-fast hover:bg-canvas-inset"
+            >
+              清空
+            </button>
+          ) : null}
+        </div>
+
+        {historyShown.length === 0 ? (
           <p className="text-[13px] text-fg-secondary">暂无记录</p>
         ) : (
-          <ul className="max-h-[480px] space-y-3 overflow-y-auto pr-1">
-            {history.map((row, index) => (
-              <li key={`${row.at}-${index}`} className="rounded-md border border-border bg-surface p-3">
-                <div className="flex flex-wrap items-center gap-2 text-[13px] leading-5">
-                  <span className="font-mono text-xs text-fg-muted">{row.at.slice(5)}</span>
-                  <span className="font-medium text-fg">{row.accountName || row.accountId || "—"}</span>
-                  <span className="rounded-md bg-brand-50 px-1.5 py-0.5 text-xs font-medium text-brand-700">
-                    {row.total}双
-                  </span>
-                  <span className="text-xs text-fg-muted">{row.packages} 个包裹</span>
-                  {row.userId ? (
-                    <span className="text-xs text-fg-muted">货代id {row.userId}</span>
+          <ul className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
+            {historyShown.map((row, index) => {
+              const key = `${row.at}-${index}`;
+              const expanded = historyOpenKey === key;
+              return (
+                <li key={key} className="rounded-md border border-border bg-surface">
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => setHistoryOpenKey(expanded ? null : key)}
+                    className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left text-[13px] leading-5 transition-colors duration-fast hover:bg-canvas-inset"
+                  >
+                    <span className="font-mono text-xs text-fg-muted">{row.at.slice(5, 16)}</span>
+                    <span className="font-medium text-fg">{row.accountName || row.accountId || "—"}</span>
+                    <span className="rounded-md bg-brand-50 px-1.5 py-0.5 text-xs font-medium text-brand-700">
+                      {row.total}双
+                    </span>
+                    {row.amount ? (
+                      <span className="text-xs font-medium text-fg-secondary">￥{row.amount.toFixed(2)}</span>
+                    ) : null}
+                    <span className="text-xs text-fg-muted">{row.packages} 个包裹</span>
+                    {userId || row.userId ? (
+                      <span className="text-xs text-fg-muted">货代id {userId || row.userId}</span>
+                    ) : null}
+                    <ChevronDown
+                      className={cn(
+                        "ml-auto size-3.5 shrink-0 text-fg-muted transition-transform duration-fast",
+                        expanded && "rotate-180",
+                      )}
+                    />
+                  </button>
+                  {expanded && row.styles.length > 0 ? (
+                    <div className="grid gap-2 border-t border-border-subtle p-3 [grid-template-columns:repeat(3,minmax(0,1fr))]">
+                      {row.styles.map((style, styleIndex) => (
+                        <div key={`${style.name}-${styleIndex}`} className="rounded-sm bg-canvas-inset p-2">
+                          <p className="text-[13px] font-medium leading-5 text-fg">{style.name || "—"}</p>
+                          <pre className="mt-0.5 whitespace-pre-wrap break-words font-sans text-xs leading-5 text-fg-secondary">
+                            {colorLines(style.colors).join("\n")}
+                            {"\n"}
+                            {style.total}双
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
                   ) : null}
-                </div>
-                {row.styles.length > 0 ? (
-                  <div className="mt-2 grid gap-2 [grid-template-columns:repeat(3,minmax(0,1fr))]">
-                    {row.styles.map((style, styleIndex) => (
-                      <div key={`${style.name}-${styleIndex}`} className="rounded-sm bg-canvas-inset p-2">
-                        <p className="text-[13px] font-medium leading-5 text-fg">{style.name || "—"}</p>
-                        <pre className="mt-0.5 whitespace-pre-wrap break-words font-sans text-xs leading-5 text-fg-secondary">
-                          {colorLines(style.colors).join("\n")}
-                          {"\n"}
-                          {style.total}双
-                        </pre>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </Dialog>

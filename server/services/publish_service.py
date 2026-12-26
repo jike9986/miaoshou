@@ -1100,8 +1100,13 @@ def publish(db: Session, payload: Mapping[str, Any], *,
             _log_operator_id: int | None = None,
             _claim_progress: Callable[[dict[str, Any]], None] | None = None,
             _category_trees: dict[str, Any] | None = None,
-            _reuse_carriers: dict[str, int] | None = None) -> dict[str, Any]:
+            _reuse_carriers: dict[str, int] | None = None,
+            _should_pause: Callable[[], bool] | None = None) -> dict[str, Any]:
     """POST /publish。发布不可撤销，所有守卫都在这里。
+
+    `_should_pause`（2026-12-15）：认领任务「暂停」用。为真时
+    `collect_and_fill_carriers` 写完当前这件就收手，没写到的那部分留在
+    pending（不记失败），返回值里 `paused=True` 让任务层把批次标成已暂停。
 
     `_reuse_carriers`（2026-12-11）：`{warehouseId: 载体ID}`。认领任务续跑时
     由 `claim_job_service.continue_job` 传入 —— 上一轮已经建出草稿、只是没
@@ -1251,6 +1256,8 @@ def publish(db: Session, payload: Mapping[str, Any], *,
     mode = "direct" if same_shop else "carrier"
     warning: str | None = language_warning
     filled_sources: list[int] = []
+    # 认领任务「暂停」：本轮写到一半就收手（2026-12-15）
+    claim_paused = False
 
     published: list[str] = []
     claimed_ids: list[str] = []
@@ -1401,6 +1408,9 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                                 local_reuse[local_index] = int(carrier)
                         if local_reuse:
                             progress_options["reuse_carriers"] = local_reuse
+                    # 暂停（2026-12-15）：认领任务点了暂停就写完当前这件收手
+                    if _should_pause is not None:
+                        progress_options["should_pause"] = _should_pause
                     # 妙手接口偶发超时（下游服务响应慢/限流）时重试 2 次。
                     # 定时任务在后台跑，没人看着重试，一次超时就让整轮失败
                     # 体验很差；这里自己退避重试，把偶发问题吃掉。
@@ -1413,7 +1423,8 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                                 shop_id=int(target_shop_id),
                                 verify_readback=not claim_only,
                                 **progress_options)
-                            if filled.get("saved"):
+                            # 暂停和「写出去了」一样算这一轮有结果，别重试 3 次
+                            if filled.get("saved") or filled.get("paused"):
                                 break
                             last_error = carrier_service.CarrierError(
                                 "载体全部写入失败")
@@ -1448,6 +1459,7 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                         f"认领需要新建载体并写入商品，但失败了：{exc}") from None
 
                 rebuilt = [str(v) for v in (filled.get("saved") or [])]
+                claim_paused = bool(filled.get("paused"))
                 claimed_ids = rebuilt
                 filled_sources = filled.get("savedSources") or []
                 claim_price_adjustments = [
@@ -1492,7 +1504,7 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                     for reason in (filled.get("failures") or []):
                         failures.append({"stage": "carrier", "certain": False,
                                          "reason": str(reason)[:200]})
-                if not rebuilt:
+                if not rebuilt and not claim_paused:
                     reason = "用本地商品数据新建载体并写入时失败"
                     if failures:
                         reason += "：" + "；".join(
@@ -1726,6 +1738,7 @@ def publish(db: Session, payload: Mapping[str, Any], *,
                                 if isinstance(entry.get("product"), Product)],
         "failures": failures,
         "claimAdjustments": claim_adjustments + claim_price_adjustments,
+        "paused": claim_paused,
         "warning": warning,
         "repriced": repriced,
         "records": {

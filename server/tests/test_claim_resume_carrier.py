@@ -124,3 +124,19 @@ def test_carrier_created_event_persists_id():
     src = inspect.getsource(claim_job_service.run)
     assert 'event.get("stage") == "carrier_created"' in src
     assert "_mark_item_carrier(" in src
+
+
+def test_carrier_id_is_written_to_the_right_chunk_rows():
+    """载体 ID 必须落到**本组**对应的那几行上（2026-12-26 修）。
+
+    事故：`sourceIndex` 是组内下标（0..99），`item_ids` 是整批列表。
+    旧代码 `item_ids[index]` 只在第 0 组碰巧对得上 —— 第 1 组往后全部写到
+    前一组那 100 行上，导致 clm_7e3eb01f401a（784 件）里第 100 行往后
+    `carrier_id` 全是 NULL（`carrier_stage` 却是 covered）。
+    续跑复用清单读 carrier_id → 90% 的商品被当成「没建过载体」重建。
+    """
+    src = inspect.getsource(claim_job_service.run)
+    assert "item_ids[index] if 0 <= index < len(item_ids)" not in src, (
+        "载体 ID 又按整批下标写了：sourceIndex 是组内下标，必须用本组切片"
+    )
+    assert "chunk_ids[index]" in src

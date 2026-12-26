@@ -237,6 +237,11 @@ export function claimStageHint(progress: ClaimProgressLike | undefined): string 
     parts.push("这条货源准备失败，正在换下一条");
   } else if (stage === "reuse") {
     parts.push("复用已有草稿作为载体");
+  } else if (stage === "fill_retry") {
+    // 单件瞬时失败原地重试（2026-12-26）：说清是「重试」不是「卡住」
+    parts.push(attempt !== undefined && rounds !== undefined
+      ? `妙手抖动，正在重试这一件（第 ${attempt} / ${rounds} 次）`
+      : "妙手抖动，正在重试这一件");
   }
 
   // 已用时间放在最后：超过 90 秒才说，短了没意义（正常一件只要几秒）。

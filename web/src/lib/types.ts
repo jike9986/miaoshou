@@ -89,6 +89,8 @@ export interface Account {
   name: string;
   /** Teacher-visible owner of this shared Miaoshou account. */
   ownerOperatorId?: string | null;
+  /** 最后绑定这个账号的操作员（管理员可见；2026-12-26 用于「只看我的」过滤）。 */
+  boundByOperatorId?: string | null;
   appIdHint: string;
   site: string | null;
   isDefault: boolean;
@@ -1359,6 +1361,8 @@ export interface Batch {
   shopId: string;
   /** 店铺名列表，与 shopId 的逗号分项一一对应。查不到时后端退回原始数字。 */
   shopNames?: string[];
+  /** 店铺对应的国家/站点名（`{shopId: "马来西亚"}`），2026-12-26 加。 */
+  shopSiteNames?: Record<string, string>;
   detailIds: string[];
   /** 指向 detailIds 里的下一条；失败不推进 */
   currentIndex: number;

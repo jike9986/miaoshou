@@ -51,9 +51,15 @@ const stageLabels: Record<string, string> = {
   collect_failed: "载体采集未完成",
   // 永久错误（账号没授权采集源等）：整批停下等人处理，不是「在处理」。
   blocked: "已暂停：需要先在妙手后台处理账号授权",
+  // 用户点了「暂停」：当前这件写完就停（2026-12-15）
+  pausing: "正在暂停：当前这件写完就停",
+  paused: "已暂停",
   claim: "正在准备商品导入",
   warehouse: "正在准备目标店铺商品仓",
   fill: "正在写入并读回核验商品",
+  // 单件遇妙手抖动（RemoteProtocolError / 连不上）：原地重试同一件（2026-12-26）。
+  // 不显示这句的话，重试那 20 秒界面停在上一件，看着像卡住。
+  fill_retry: "某件遇到妙手抖动，正在重试这一件",
   verified: "当前组已完成读回核验",
   verify_failed: "当前组有商品未通过读回核验",
 };
@@ -141,6 +147,26 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
     },
     onError: (error: Error) => {
       toast.error("继续失败", { description: apiErrorMessage(error) });
+    },
+  });
+
+  // 暂停一个正在跑的认领任务：写完当前这件就收手，剩下的留在「待处理」，
+  // 之后用「继续未完成」接着跑（见 claim_job_service.pause_job）。
+  const pauseJob = useMutation({
+    mutationFn: (params: { batchId: string; accountId: string }) =>
+      api.post<{ batch: Batch; message?: string }>(
+        `/claim-jobs/${encodeURIComponent(params.batchId)}/pause`,
+        {},
+        { query: { accountId: params.accountId }, timeoutMs: 30_000 },
+      ),
+    onSuccess: (data) => {
+      toast.success(data.message || "已请求暂停，当前这件写完就停", { duration: 6000 });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.claimJobs.all });
+      void list.refetch();
+      if (expanded) void detail.refetch();
+    },
+    onError: (error: Error) => {
+      toast.error("暂停失败", { description: apiErrorMessage(error) });
     },
   });
 
@@ -275,11 +301,25 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
         // 显示「账号 / 店铺名」，只有数字对不上号（负责人 2026-12-04：
         // 「这种都不知道是发到哪个账号的哪个店铺不能显示吗」）。
         // 后端补了 accountName / shopNames；老后端没这两个字段时退回数字。
-        const namedShops = job.shopNames?.length
-          ? job.shopNames.join("、")
-          : job.shopId;
+        // 店铺名后面带国家（2026-12-26 负责人：「批次上面的店铺名字后面加上
+        // 对应的国家」）。同一个账号下会挂多个站点的店铺（马来西亚 / 泰国 …），
+        // 只写名字分不清货发到哪。后端 `shopSiteNames` 是 `{shopId: 国家}`。
+        const shopIds = String(job.shopId ?? "")
+          .split(",")
+          .map((value) => value.trim())
+          .filter(Boolean);
+        const shopLabelFor = (ids: string[]): string =>
+          ids
+            .map((id) => {
+              const index = shopIds.indexOf(id);
+              const name = job.shopNames?.[index] ?? id;
+              const country = job.shopSiteNames?.[id] ?? "";
+              return country ? `${name}（${country}）` : name;
+            })
+            .join("、");
+        const namedShops = shopLabelFor(shopIds) || job.shopId;
         const shopLabel = isPublishJob && failedShopIds.length > 0
-          ? `店铺 ${failedShopIds.join("、")}`
+          ? `店铺 ${shopLabelFor(failedShopIds) || failedShopIds.join("、")}`
           : `店铺 ${namedShops}`;
         const accountLabel = job.accountName || "";
         // 卡片上要显示的所有错误（见下面渲染处的说明）。
@@ -306,6 +346,20 @@ export function ClaimJobsPanel({ accountId, operatorId, list, focusJobId }: {
               <span>{accountLabel ? `${accountLabel} / ` : ""}{shopLabel}</span>
               <span className="text-fg-muted">{formatDate(job.createdAt)}</span>
               <div className="ml-auto flex items-center gap-1">
+                {/* 暂停（2026-12-15）：写完当前这件就收手，批次变成「已暂停」，
+                    剩下的用「继续未完成」接着跑。发布任务不走这套，不给按钮。 */}
+                {active && !isPublishJob && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={pauseJob.isPending
+                      && pauseJob.variables?.batchId === job.id}
+                    onClick={() => pauseJob.mutate({
+                      batchId: job.id,
+                      accountId: job.accountId ?? accountId ?? "",
+                    })}
+                  >暂停</Button>
+                )}
                 {/* 单店重试：只重跑失败的店铺 / 失败的商品，已成功的一件都不碰。
                     整批重发会把已经发成功的店铺再发一遍（发布不可撤销）。 */}
                 {canContinue && (

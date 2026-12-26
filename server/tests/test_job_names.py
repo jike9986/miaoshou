@@ -139,3 +139,40 @@ def test_shop_name_is_scoped_by_account():
         assert row["shopNames"] == ["A的店"], "必须按 account_id 限定，不能查到 B 的店名"
     finally:
         db.close()
+
+def test_shop_country_is_attached_for_batch_card():
+    """批次卡片店铺名后面要带国家（2026-12-26 负责人：「批次上面的店铺名字
+    后面加上对应的国家」）。`site` 用全称 SITE_NAMES，不用妙手的简称「马来」。"""
+    init_db()
+    db = SessionLocal()
+    try:
+        unique = uuid.uuid4().hex[:10]
+        account = Account(name=f"奚佳玥-{unique}", app_key=f"site-{unique}")
+        db.add(account)
+        db.commit()
+        db.add_all([
+            Shop(account_id=account.id, shop_id="19974446",
+                 name="C xyj shop", site="MY", site_name="马来"),
+            Shop(account_id=account.id, shop_id="20994141",
+                 name="Liaojuan&shop", site="VN", site_name="越南"),
+        ])
+        db.commit()
+        batch = Batch(id=f"clm_{unique}", account_id=account.id,
+                      shop_id="19974446,20994141", status="failed",
+                      detail_ids=[], current_index=0,
+                      settings={"kind": "warehouse_claim"}, results=[], errors=[])
+        db.add(batch)
+        db.commit()
+        batch_id = batch.id
+    finally:
+        db.close()
+
+    db = SessionLocal()
+    try:
+        result = claim_job_service.list_jobs(db, account.id, 50)
+        row = next(item for item in result["items"] if item["id"] == batch_id)
+        assert row["shopSiteNames"] == {
+            "19974446": "马来西亚", "20994141": "越南"}, (
+            "国家要用全称（马来西亚 / 越南），不能用妙手的简称「马来」")
+    finally:
+        db.close()
