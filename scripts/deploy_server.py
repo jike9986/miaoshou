@@ -100,6 +100,22 @@ FILES = [
     ("main.py",                             "main.py"),
 ]
 
+# 2026-12-26 精简：剥注释/文档串动了 server 下每个 .py。上面这份增量清单只列了
+# 历史上改过的文件，没列到的那些在服务器上仍是带注释的旧文本 —— 行为一样，但
+# 仓库与线上成了两份代码，而且清单守卫会报「改了没列」（一屏 152 个文件）。
+# 这里全量对齐：本地 server/ 下运行时会 import 到的 .py 一律补进清单。
+# 测试 / 探针 / 运维脚本（tests、_meas、scripts）和本地配置不进，见 SKIP_FILES。
+_PY_DEV_DIRS = {"tests", "_meas", "scripts", "__pycache__"}
+_PY_LOCAL_ONLY = {"core/config_local.py"}
+_LISTED = {remote for _local, remote in FILES}
+for _p in sorted(LOCAL_BASE.rglob("*.py")):
+    _rel = _p.relative_to(LOCAL_BASE).as_posix()
+    if set(_rel.split("/")[:-1]) & _PY_DEV_DIRS or _rel in _PY_LOCAL_ONLY:
+        continue
+    if _rel not in _LISTED:
+        FILES.append((_rel, _rel))
+        _LISTED.add(_rel)
+
 def read_password() -> str:
     lines = [l.strip() for l in PASSWORD_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
     return lines[-1]
