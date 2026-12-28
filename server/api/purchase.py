@@ -415,33 +415,73 @@ def package_tabs(db: DbSession, operator: OperatorDep,
 STYLE_CODE_RE = re.compile(r"^(\d{3,})\s*(.*)$")
 _COLOR_CN = {
     "hitam": "黑", "putih": "白", "merah": "红", "biru": "蓝", "hijau": "绿",
-    "kuning": "黄", "oren": "橙", "ungu": "紫", "kelabu": "灰", "emas": "金",
-    "perak": "银", "coklat": "棕", "muda": "浅", "pekat": "深", "gelap": "深",
-    "mawar": "玫瑰", "glasier": "冰蓝", "warna": "", "pink": "粉", "purple": "紫",
-    "black": "黑", "white": "白", "red": "红", "blue": "蓝", "green": "绿",
-    "yellow": "黄", "orange": "橙", "grey": "灰", "gray": "灰", "gold": "金",
-    "silver": "银", "brown": "棕", "biru": "蓝",
+    "kuning": "黄", "oren": "橙", "jingga": "橙", "ungu": "紫", "kelabu": "灰",
+    "emas": "金", "perak": "银", "coklat": "棕", "cokelat": "棕", "koko": "棕",
+    "kopi": "咖啡", "mawar": "玫瑰", "glasier": "冰蓝", "pasir": "米色",
+    "krim": "米白", "krem": "米白", "khaki": "卡其", "beige": "米色",
+    "salji": "雪白", "zaitun": "橄榄", "maroon": "栗红", "navy": "藏蓝",
+    "olive": "橄榄", "army": "军绿", "aurora": "极光", "mewah": "奢华",
+    "marshmallow": "棉花糖", "kulit": "皮", "kasut": "鞋", "fabrik": "布",
+    "kanvas": "帆布", "kotak": "盒装", "bahan": "材料", "mesra": "环保",
+    "alam": "环境", "puisi": "诗", "bunga": "花", "persik": "桃",
+    "warna": "", "berwarna": "", "dan": "", "dengan": "",
+    "pink": "粉", "purple": "紫", "black": "黑", "white": "白", "red": "红",
+    "blue": "蓝", "green": "绿", "yellow": "黄", "orange": "橙", "grey": "灰",
+    "gray": "灰", "gold": "金", "silver": "银", "brown": "棕", "coffee": "咖啡",
+    "cream": "米白", "ivory": "象牙白", "rose": "玫瑰", "violet": "紫",
+    "đen": "黑", "trắng": "白", "đỏ": "红", "hồng": "粉", "vàng": "黄",
+    "tím": "紫", "nâu": "棕", "xám": "灰", "xanh": "蓝", "bạc": "银",
+    "cam": "橙", "mét": "米", "màu": "", "và": "", "hết": "断", "hàng": "货",
+    "chiến": "战争", "tranh": "",
+    "ดำ": "黑", "ขาว": "白", "แดง": "红", "เขียว": "绿", "เหลือง": "黄",
+    "น้ำเงิน": "蓝", "ชมพู": "粉", "น้ำตาล": "棕", "เทา": "灰", "ม่วง": "紫",
+    "ทอง": "金", "เงิน": "银", "สี": "", "และ": "",
 }
+_COLOR_PHRASES = (
+    ("merah jambu mawar", "玫瑰粉"), ("merah jambu", "粉红"),
+    ("hitam pekat", "深黑"), ("biru glasier", "冰蓝"), ("oren kelabu", "橙灰"),
+    ("emas hitam", "黑金"), ("dua bar", "两条杠"), ("dua jalur", "两条杠"),
+    ("dalam kotak", "盒装"), ("berkotak", "盒装"), ("kulit hitam", "黑皮"),
+    ("bahan mesra", "环保材料"), ("mesra alam", "环保"),
+    ("dibungkus dalam", "包装"), ("dibungkus", "包装"),
+    ("kasut bola baling", "球鞋"), ("fabrik kanvas", "帆布"),
+    ("puisi bunga persik", "桃花诗"), ("ngựa cầu vồng", "彩虹马"),
+    ("cầu vồng", "彩虹"), ("nụ cười", "笑脸"), ("cà phê", "咖啡"),
+    ("chiến tranh", "战争"), ("đã hết hàng", "已断货"), ("hết hàng", "断货"),
+    ("kích thước", "尺码"), ("xanh dương đậm", "深蓝"), ("xanh dương", "蓝"),
+    ("xanh lá cây", "绿"), ("xanh lá", "绿"),
+    ("สีน้ำเงิน", "蓝"), ("สีน้ำตาล", "棕"), ("สีเหลือง", "黄"),
+    ("สีเขียว", "绿"), ("สีชมพู", "粉"), ("สีม่วง", "紫"), ("สีเทา", "灰"),
+    ("สีดำ", "黑"), ("สีแดง", "红"), ("สีขาว", "白"),
+    ("berwarna", ""), ("warna", ""), ("màu", ""), ("และ", ""),
+)
+_COLOR_DARK = ("tua", "pekat", "gelap", "đậm", "tối", "เข้ม")
+_COLOR_LIGHT = ("muda", "cerah", "terang", "nhạt", "sáng", "อ่อน")
 def _cn_color(raw: str) -> str:
     text = (raw or "").strip()
     if not text:
         return "—"
     lowered = text.casefold()
-    for phrase, cn in (
-        ("merah jambu mawar", "玫瑰粉"),
-        ("merah jambu", "粉红"),
-        ("hitam pekat", "深黑"),
-        ("biru glasier", "冰蓝"),
-        ("oren kelabu", "橙灰"),
-        ("emas hitam", "黑金"),
-    ):
-        lowered = lowered.replace(phrase, cn)
+    for phrase, cn in sorted(_COLOR_PHRASES, key=lambda pair: len(pair[0]),
+                             reverse=True):
+        lowered = lowered.replace(phrase, f" {cn} " if cn else " ")
     out: list[str] = []
-    for token in lowered.replace(",", " ").replace(".", " ").split():
+    for token in (lowered.replace("-", " - ").replace("–", " – ")
+                  .replace("—", " — ").replace(",", " ").replace(".", " ")
+                  .split()):
         if token.isdigit():
             out.append(token)
+        elif token in ("-", "–", "—"):
+            out.append(token)
+        elif len(token) == 1 and token.isascii() and token.isalpha():
+            continue
+        elif token in _COLOR_DARK:
+            out[-1] = f"深{out[-1]}" if out else "深"
+        elif token in _COLOR_LIGHT:
+            out[-1] = f"浅{out[-1]}" if out else "浅"
         elif token in _COLOR_CN:
-            out.append(_COLOR_CN[token])
+            if _COLOR_CN[token]:
+                out.append(_COLOR_CN[token])
         else:
             out.append(token)
     return "".join(out).strip() or text
