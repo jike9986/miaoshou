@@ -678,7 +678,7 @@ export function StatsPanel({
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-subtle px-3">
             <span className="text-[13px] font-medium leading-5 text-fg">统计数据</span>
             <span className="rounded-md bg-brand-50 px-2 py-0.5 text-[13px] font-semibold leading-5 text-brand-700">
-              {shownStats?.total ?? 0}双
+              {shownStats?.total ?? 0}双 / ￥{purchaseAmount > 0 ? purchaseAmount.toFixed(2) : "—"}
             </span>
             <Input
               value={userId}
