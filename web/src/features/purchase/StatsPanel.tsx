@@ -105,6 +105,7 @@ const readFrozen = (accountId: string): FrozenStat | null => {
 
 const userIdKey = (accountId: string): string => `stats_user_id:${accountId}`;
 const productsKey = (accountId: string): string => `stats_products:${accountId}`;
+const colorNamesKey = (accountId: string): string => `stats_color_names:${accountId}`;
 const namesKey = (accountId: string): string => `stats_names:${accountId}`;
 const pricesKey = (accountId: string): string => `stats_prices:${accountId}`;
 const cardsKey = (accountId: string): string => `stats_cards:${accountId}`;
@@ -140,6 +141,17 @@ const readNames = (accountId: string): Record<string, string> => {
   }
 };
 
+/** 手动改过的颜色名（原词 → 新名），按账号存本机 */
+const readColorNames = (accountId: string): Record<string, string> => {
+  try {
+    const raw = localStorage.getItem(colorNamesKey(accountId));
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed as Record<string, string> : {};
+  } catch {
+    return {};
+  }
+};
+
 const readChosen = (accountId: string): string[] => {
   try {
     const raw = localStorage.getItem(productsKey(accountId));
@@ -150,10 +162,10 @@ const readChosen = (accountId: string): string[] => {
   }
 };
 
-/** 颜色 → 「橙37*1 39*1 …」逐行文本 */
-const colorLines = (colors: StatsColor[]): string[] =>
+/** 颜色 → 「橙37*1 39*1 …」逐行文本；names 是手改过的颜色名（原词 → 新名） */
+const colorLines = (colors: StatsColor[], names: Record<string, string> = {}): string[] =>
   colors.map((item) =>
-    `${item.color}${item.sizes.map((s) => `${s.size}*${s.count}`).join(" ")}`);
+    `${names[item.color] || item.color}${item.sizes.map((s) => `${s.size}*${s.count}`).join(" ")}`);
 
 export function StatsPanel({
   accountId,
@@ -184,6 +196,9 @@ export function StatsPanel({
   const [snapshots, setSnapshots] = useState<Record<string, { title: string; picUrl: string; code: string }>>({});
   const [editingNameId, setEditingNameId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
+  const [colorNames, setColorNames] = useState<Record<string, string>>({});
+  const [editingColor, setEditingColor] = useState<string | null>(null);
+  const [colorDraft, setColorDraft] = useState("");
 
   // 换账号：读回这个账号上次选的产品和货代id
   useEffect(() => {
@@ -192,6 +207,8 @@ export function StatsPanel({
       setStats(null);
       setUserId("");
       setNames({});
+      setColorNames({});
+      setEditingColor(null);
       return;
     }
     setChosen(readChosen(accountId));
@@ -201,6 +218,8 @@ export function StatsPanel({
     setSnapshots(readCardSnaps(accountId));
     setFrozen(readFrozen(accountId));
     setEditingNameId(null);
+    setColorNames(readColorNames(accountId));
+    setEditingColor(null);
     setUserId(localStorage.getItem(userIdKey(accountId)) ?? "");
   }, [accountId]);
 
@@ -377,6 +396,21 @@ export function StatsPanel({
     setEditingNameId(null);
   };
 
+  const beginEditColor = (color: string): void => {
+    setEditingColor(color);
+    setColorDraft(colorNames[color] || color);
+  };
+
+  const commitColor = (color: string): void => {
+    const value = colorDraft.trim();
+    const next = { ...colorNames };
+    if (value && value !== color) next[color] = value;
+    else delete next[color];
+    setColorNames(next);
+    if (accountId) localStorage.setItem(colorNamesKey(accountId), JSON.stringify(next));
+    setEditingColor(null);
+  };
+
   const updatePrice = (productId: string, value: string): void => {
     const clean = value.replace(/[^0-9.]/g, "");
     const next = { ...prices };
@@ -475,7 +509,7 @@ export function StatsPanel({
     const lines: string[] = [];
     const heading = nameForStyle(style);
     if (heading && heading !== "—") lines.push(heading);
-    lines.push(...colorLines(style.colors));
+    lines.push(...colorLines(style.colors, colorNames));
     lines.push(userId ? `${style.total}双 ${userId}` : `${style.total}双`);
     return lines.join("\n");
   };
@@ -485,7 +519,7 @@ export function StatsPanel({
     const lines: ImageLine[] = [];
     const heading = nameForStyle(style);
     if (heading && heading !== "—") lines.push({ text: heading, size: 22 });
-    colorLines(style.colors).forEach((text, index) => {
+    colorLines(style.colors, colorNames).forEach((text, index) => {
       lines.push({ text, size: 20, gapBefore: index === 0 && lines.length > 0 ? 16 : 0 });
     });
     lines.push({
@@ -527,7 +561,7 @@ export function StatsPanel({
     ];
     for (const style of shownStats.styles) {
       lines.push({ text: `${nameForStyle(style)}  ${style.total}双`, size: 22, gapBefore: 22 });
-      colorLines(style.colors).forEach((text) => lines.push({ text, size: 20 }));
+      colorLines(style.colors, colorNames).forEach((text) => lines.push({ text, size: 20 }));
     }
     try {
       const blob = await renderTextImage(lines);
@@ -710,11 +744,49 @@ export function StatsPanel({
                       复制
                     </Button>
                   </div>
-                  <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-[13px] leading-6 text-fg">
-                    {colorLines(style.colors).join("\n")}
-                    {"\n"}
-                    {userId ? `${style.total}双 ${userId}` : `${style.total}双`}
-                  </pre>
+                  <div className="mt-1 flex flex-col font-sans text-[13px] leading-6 text-fg">
+                    {style.colors.map((item) => (
+                      <div key={item.color} className="flex min-w-0 items-baseline">
+                        {editingColor === item.color ? (
+                          <input
+                            autoFocus
+                            value={colorDraft}
+                            maxLength={16}
+                            placeholder="颜色名"
+                            aria-label={`改颜色名 ${item.color}`}
+                            onChange={(event) => setColorDraft(event.currentTarget.value)}
+                            onBlur={() => commitColor(item.color)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") commitColor(item.color);
+                              if (event.key === "Escape") setEditingColor(null);
+                            }}
+                            style={{
+                              width: Math.min(
+                                160,
+                                Math.max(40, Math.ceil(measureTextWidth(colorDraft || "颜色", 13)) + 18),
+                              ),
+                            }}
+                            className="h-6 shrink-0 rounded-sm border border-brand-600 bg-surface px-1 text-[13px] leading-5 text-fg outline-none"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            title="点击改颜色名"
+                            onClick={() => beginEditColor(item.color)}
+                            className="shrink-0 rounded-sm border border-transparent px-0.5 text-left text-fg transition-colors duration-fast hover:border-border-strong hover:bg-canvas-inset"
+                          >
+                            {colorNames[item.color] || item.color}
+                          </button>
+                        )}
+                        <span className="min-w-0 break-words">
+                          {item.sizes.map((s) => `${s.size}*${s.count}`).join(" ")}
+                        </span>
+                      </div>
+                    ))}
+                    <span>
+                      {userId ? `${style.total}双 ${userId}` : `${style.total}双`}
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -829,7 +901,7 @@ export function StatsPanel({
                     {nameForStyle(style)} · {style.total}双
                   </p>
                   <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-fg-secondary">
-                    {colorLines(style.colors).join("\n")}
+                    {colorLines(style.colors, colorNames).join("\n")}
                   </pre>
                 </li>
               ))}
@@ -915,7 +987,7 @@ export function StatsPanel({
                         <div key={`${style.name}-${styleIndex}`} className="rounded-sm bg-canvas-inset p-2">
                           <p className="text-[13px] font-medium leading-5 text-fg">{style.name || "—"}</p>
                           <pre className="mt-0.5 whitespace-pre-wrap break-words font-sans text-xs leading-5 text-fg-secondary">
-                            {colorLines(style.colors).join("\n")}
+                            {colorLines(style.colors, colorNames).join("\n")}
                             {"\n"}
                             {style.total}双
                           </pre>
