@@ -15,7 +15,7 @@ def _package_version() -> str:
             continue
         if value:
             return value
-    return "0.1.118"
+    return "0.1.119"
 APP_VERSION = _package_version()
 UPDATE_MANIFEST_URL = "https://aohuang888.com/miaoshou-downloads/version.json"
 UPDATE_HOST_WHITELIST = {
