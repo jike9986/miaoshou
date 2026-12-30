@@ -119,6 +119,8 @@ interface PackageRow {
     exchangeRate?: number;
     paymentMethod?: string;
     buyerMessage?: string;
+    /** TikTok 官方仓为 FD-MY02 这类；卖家自建仓是「奥皇云仓…」 */
+    platformWarehouseName?: string;
   };
 }
 
@@ -529,7 +531,12 @@ export function PurchasePage() {
     const canApply = pkg.appPackageStatus === "wait_seller_send";
     const purchased = Boolean(pkg.purchase?.purchased);
     const shopInfo = pkg.shopId != null ? shopMap[String(pkg.shopId)] : undefined;
-    const warehouseBadge = shopInfo ? (Number(shopInfo.isCb) === 1 ? "内" : "海") : "";
+    // 内 / 海 看包裹上的平台仓名（2026-12-30）：店铺的 isCb 三个店都是 1，一律判成「内」；
+    // TikTok 官方仓（FD-MY02 这种）货在海外仓、本地发货 = 海；「奥皇云仓…」是国内集货仓 = 内。
+    const warehouseName = String(order.platformWarehouseName ?? "").trim();
+    const warehouseBadge = warehouseName
+      ? (/^fd/i.test(warehouseName) || warehouseName.includes("官方") ? "海" : "内")
+      : (shopInfo ? (Number(shopInfo.isCb) === 1 ? "内" : "海") : "");
     const showCountdown = statusTab === "waitProcess" || statusTab === "waitShip";
     // 已发货（wait_receiver_confirm）/ 已完成（finished）才算发出去了，才有物流轨迹
     const isShipped = pkg.appPackageStatus === "wait_receiver_confirm" || pkg.appPackageStatus === "finished";
@@ -580,7 +587,11 @@ export function PurchasePage() {
           <span className="font-mono text-fg">{order.platformOrderSn ?? "—"}</span>
           {warehouseBadge ? (
             <Tooltip
-              content={warehouseBadge === "内" ? "国内仓库（货在国内，发海外）" : "海外仓库（货在海外，本地发货）"}
+              content={
+                (warehouseBadge === "内"
+                  ? "国内仓库（货在国内，发海外）"
+                  : "海外仓库（货在海外，本地发货）") + (warehouseName ? ` · ${warehouseName}` : "")
+              }
               side="top"
             >
               <span className="inline-block cursor-help rounded-sm bg-warning-100 px-1 text-[11px] text-warning-700">
