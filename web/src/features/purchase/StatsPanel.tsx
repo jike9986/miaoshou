@@ -587,7 +587,6 @@ export function StatsPanel({
           {!accountId ? (
             <EmptyState
               title="先勾选账号"
-              description="右上角账号下拉里勾上要统计哪个账号的订单。"
               minHeight={200}
             />
           ) : productsLoading ? (
@@ -813,7 +812,6 @@ export function StatsPanel({
         {products.length === 0 ? (
           <EmptyState
             title="订单里没有鞋子"
-            description="这个账号待处理的订单里没有商品。"
             minHeight={140}
           />
         ) : (

@@ -9,7 +9,7 @@
 //   · MCP 补的是我们原来没有的能力：销量/周转/利润/订单/库存查询、AI 文案与图片。
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plug, RefreshCw, Search, Trash2 } from "lucide-react";
-import { Button, Card, CardDescription, CardTitle, Input, toast } from "@/components/ui";
+import { Button, Card, CardTitle, Input, toast } from "@/components/ui";
 import { api, apiErrorMessage } from "@/lib/api";
 import { useAuthStatus } from "@/lib/queries";
 
@@ -141,10 +141,6 @@ export function McpPanel() {
           <Plug className="size-4 text-fg-muted" strokeWidth={1.75} />
           <CardTitle>妙手 MCP</CardTitle>
         </div>
-        <CardDescription>
-          妙手 2026-12 开放的 MCP 通道（Streamable HTTP）。密钥在妙手后台
-          「更多 → MCP 管理」里复制，与当前登录的妙手子账号绑定。
-        </CardDescription>
         <div className="mt-4 space-y-3 border-t border-border pt-4">
           <div className="text-sm text-fg-secondary">
             状态：
@@ -155,7 +151,7 @@ export function McpPanel() {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="min-w-[280px] flex-1"
-              placeholder="粘贴 X-Mcp-Key（mcp_…）"
+              placeholder="X-Mcp-Key"
               value={keyInput}
               onChange={(event) => setKeyInput(event.target.value)}
             />
@@ -224,7 +220,6 @@ export function McpPanel() {
       {selected ? (
         <Card padding="normal">
           <CardTitle>调用：{selected.name}</CardTitle>
-          <CardDescription>参数按工具的 inputSchema 填 JSON。</CardDescription>
           <textarea
             className="mt-3 h-32 w-full rounded-md border border-border bg-surface-1 p-2 font-mono text-xs"
             value={argsText}

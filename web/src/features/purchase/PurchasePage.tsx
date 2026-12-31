@@ -885,13 +885,11 @@ export function PurchasePage() {
               <EmptyState
                 icon={<ShoppingCart strokeWidth={1.5} />}
                 title="先勾选账号"
-                description="右上角账号下拉里勾上要看哪个账号的订单。"
               />
             ) : (
               <EmptyState
                 icon={<ShoppingCart strokeWidth={1.5} />}
                 title="还没有账号配置妙手 MCP 密钥"
-                description="采购和订单走妙手 MCP 通道，需要先到「连接妙手」给账号填一次 MCP 密钥。"
                 action={{ label: "去连接妙手", onClick: () => navigate("/unlock") }}
               />
             )
@@ -899,7 +897,6 @@ export function PurchasePage() {
             <EmptyState
               icon={<ShoppingCart strokeWidth={1.5} />}
               title="还没有配置妙手 MCP 密钥"
-              description="采购和订单走妙手 MCP 通道，需要先到「连接妙手」给账号填一次 MCP 密钥。"
               action={{ label: "去连接妙手", onClick: () => navigate("/unlock") }}
             />
           ) : error ? (
@@ -919,7 +916,6 @@ export function PurchasePage() {
             <EmptyState
               icon={<ShoppingCart strokeWidth={1.5} />}
               title="还没有采购单"
-              description="采购单是向供应商下的单，妙手「采购」页里建过才会出现在这里。"
             />
           ) : tab === "packages" ? (
             <div>{packages.map((pkg, index) => renderPackageCard(pkg, index))}</div>

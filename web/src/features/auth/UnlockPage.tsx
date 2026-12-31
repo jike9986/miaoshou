@@ -329,11 +329,11 @@ export function UnlockPage() {
     if (!name) return;
     // 账号名称不能是密钥（2026-12-26）：同连接表单那条校验
     if (name.length > 24 && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(name)) {
-      toast.error("账号名称看起来像密钥", { description: "请填一个给人看的名（例如「吴丽玲」）" });
+      toast.error("账号名称看起来像密钥");
       return;
     }
     if (editMcpKey.trim() && name === editMcpKey.trim()) {
-      toast.error("账号名称不能填 MCP 密钥", { description: "名称在上面，密钥在下面，两格别填反" });
+      toast.error("账号名称不能填 MCP 密钥");
       return;
     }
     setSavingEdit(true);
@@ -386,7 +386,7 @@ export function UnlockPage() {
     // 但不允许 24 字以上的纯 ASCII 长串。
     const trimmedName = rememberName.trim();
     if (trimmedName && trimmedName.length > 24 && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(trimmedName)) {
-      next.name = "账号名称看起来像密钥，请填一个给人看的名（例如「吴丽玲」）";
+      next.name = "账号名称看起来像密钥";
     } else if (mcpKey.trim() && trimmedName && trimmedName === mcpKey.trim()) {
       next.name = "账号名称不能填 MCP 密钥";
     }
@@ -523,7 +523,6 @@ export function UnlockPage() {
                     id={nameField}
                     value={rememberName}
                     maxLength={60}
-                    placeholder="不填就用「妙手」+ AppID 末四位"
                     onChange={(event) => {
                       setRememberName(event.currentTarget.value);
                       if (errors.name) setErrors((prev) => ({ ...prev, name: undefined }));
